@@ -27,6 +27,72 @@ actor GitRunner {
         return await task.value
     }
 
+    /// Clones a repository without serializing behind active workspace git operations.
+    nonisolated func clone(url: String, to destination: URL, environment extraEnv: [String: String] = [:]) async -> Result {
+        let parent = destination.deletingLastPathComponent()
+        let process = Process()
+        process.executableURL = URL(filePath: "/usr/bin/git")
+        process.arguments = ["clone", "--", url, destination.path(percentEncoded: false)]
+        process.currentDirectoryURL = parent
+
+        var environment = ProcessInfo.processInfo.environment
+        environment["LC_ALL"] = "C"
+        environment["GIT_TERMINAL_PROMPT"] = "0"
+        environment["GIT_OPTIONAL_LOCKS"] = "0"
+        for (k, v) in extraEnv { environment[k] = v }
+        process.environment = environment
+
+        let stdoutPipe = Pipe()
+        let stderrPipe = Pipe()
+        process.standardOutput = stdoutPipe
+        process.standardError = stderrPipe
+
+        return await withCheckedContinuation { continuation in
+            let stdoutBuf = OutputBuffer()
+            let stderrBuf = OutputBuffer()
+
+            stdoutPipe.fileHandleForReading.readabilityHandler = { handle in
+                let chunk = handle.availableData
+                if !chunk.isEmpty { stdoutBuf.append(chunk) }
+            }
+            stderrPipe.fileHandleForReading.readabilityHandler = { handle in
+                let chunk = handle.availableData
+                if !chunk.isEmpty { stderrBuf.append(chunk) }
+            }
+
+            process.terminationHandler = { proc in
+                stdoutPipe.fileHandleForReading.readabilityHandler = nil
+                stderrPipe.fileHandleForReading.readabilityHandler = nil
+                let remainingOut = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+                if !remainingOut.isEmpty { stdoutBuf.append(remainingOut) }
+                let remainingErr = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+                if !remainingErr.isEmpty { stderrBuf.append(remainingErr) }
+                try? stdoutPipe.fileHandleForReading.close()
+                try? stderrPipe.fileHandleForReading.close()
+
+                continuation.resume(returning: Result(
+                    exitCode: proc.terminationStatus,
+                    stdout: stdoutBuf.string(),
+                    stderr: stderrBuf.string()
+                ))
+            }
+
+            do {
+                try process.run()
+            } catch {
+                stdoutPipe.fileHandleForReading.readabilityHandler = nil
+                stderrPipe.fileHandleForReading.readabilityHandler = nil
+                try? stdoutPipe.fileHandleForReading.close()
+                try? stderrPipe.fileHandleForReading.close()
+                continuation.resume(returning: Result(
+                    exitCode: -1,
+                    stdout: "",
+                    stderr: error.localizedDescription
+                ))
+            }
+        }
+    }
+
     private func executeGitProcess(arguments: [String], in directory: URL) async -> Result {
         let process = Process()
         process.executableURL = URL(filePath: gitExecutable)

@@ -1,14 +1,15 @@
 import AppKit
 import SwiftUI
 
-/// Window root for a workspace: resolves the project bookmark, then shows the editor.
+/// Window root for a workspace: resolves the project bookmark, or shows an empty workspace window (⇧⌘N).
 struct WorkspaceWindow: View {
-    let projectID: RecentProject.ID?
+    let target: WorkspaceTarget?
 
     @Environment(\.openWindow) private var openWindow
     @Environment(\.dismissWindow) private var dismissWindow
     @Environment(\.dismiss) private var dismiss
     @State private var workspace: WorkspaceModel?
+    @State private var emptyController: EmptyWindowController?
     @State private var errorMessage: String?
 
     @MainActor private static var openCount = 0
@@ -17,6 +18,13 @@ struct WorkspaceWindow: View {
         Group {
             if let workspace {
                 WorkspaceView(workspace: workspace)
+            } else if let emptyController {
+                EmptyWorkspaceView(
+                    controller: emptyController,
+                    onOpenInPlace: { projectID, url in
+                        openProjectInPlace(projectID: projectID, url: url)
+                    }
+                )
             } else if let errorMessage {
                 ContentUnavailableView {
                     Label("Can’t Open Project", systemImage: "exclamationmark.triangle")
@@ -33,7 +41,7 @@ struct WorkspaceWindow: View {
                     .frame(minWidth: 500, minHeight: 360)
             }
         }
-        .background(WorkspaceWindowConfigurator(projectID: projectID))
+        .background(WorkspaceWindowConfigurator(target: target))
         .onAppear {
             ExternalOpener.shared.openWindow = openWindow
             Self.openCount += 1
@@ -43,6 +51,9 @@ struct WorkspaceWindow: View {
         .onDisappear {
             if let workspace, KeyWorkspace.shared.current === workspace {
                 KeyWorkspace.shared.current = nil
+            }
+            if let emptyController, KeyEmptyWindow.shared.current === emptyController {
+                KeyEmptyWindow.shared.current = nil
             }
             if let workspace { ExternalOpener.shared.workspaceDidClose(workspace) }
             workspace?.close()
@@ -55,19 +66,43 @@ struct WorkspaceWindow: View {
 
     private func load() {
         guard workspace == nil else { return }
-        guard let projectID else {
+        guard let target else {
             // e.g. a restored window that never had a project: just close it.
             dismiss()
             return
         }
-        do {
-            let url = try RecentProjectsStore.shared.resolveURL(for: projectID)
-            let workspace = WorkspaceModel(rootURL: url)
-            self.workspace = workspace
-            ExternalOpener.shared.workspaceDidOpen(workspace, projectID: projectID)
-        } catch {
-            errorMessage = error.localizedDescription
+        switch target {
+        case .project(let projectID):
+            do {
+                let url = try RecentProjectsStore.shared.resolveURL(for: projectID)
+                let workspace = WorkspaceModel(rootURL: url)
+                self.workspace = workspace
+                ExternalOpener.shared.workspaceDidOpen(workspace, projectID: projectID)
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+        case .empty:
+            if emptyController == nil {
+                emptyController = EmptyWindowController()
+            }
         }
+    }
+
+    private func openProjectInPlace(projectID: RecentProject.ID, url: URL) {
+        if let existing = ExternalOpener.shared.openWorkspace(forProjectURL: url) {
+            existing.window?.makeKeyAndOrderFront(nil)
+            dismiss()
+            return
+        }
+        let resolvedURL = (try? RecentProjectsStore.shared.resolveURL(for: projectID)) ?? url
+        let newWorkspace = WorkspaceModel(rootURL: resolvedURL)
+        newWorkspace.isSidebarVisible = emptyController?.isSidebarVisible ?? true
+        if let emptyController, KeyEmptyWindow.shared.current === emptyController {
+            KeyEmptyWindow.shared.current = nil
+        }
+        emptyController = nil
+        workspace = newWorkspace
+        ExternalOpener.shared.workspaceDidOpen(newWorkspace, projectID: projectID)
     }
 }
 
@@ -388,29 +423,220 @@ struct ToastCard: View {
     }
 }
 
-/// Prevents tab merging in fullscreen mode and seamlessly promotes new windows to fullscreen when needed.
-struct WorkspaceWindowConfigurator: NSViewRepresentable {
-    let projectID: RecentProject.ID?
-    static var pendingFullScreenIDs: Set<RecentProject.ID> = []
+/// Empty workspace window opened by Cmd+Shift+N: blank sidebar on the left and welcome options in the center.
+struct EmptyWorkspaceView: View {
+    @Bindable var controller: EmptyWindowController
+    let onOpenInPlace: (RecentProject.ID, URL) -> Void
 
-    func makeNSView(context: Context) -> NSView {
-        let view = NSView()
-        DispatchQueue.main.async { [weak view] in
-            guard let window = view?.window else { return }
-            window.tabbingMode = .disallowed
-            if let projectID, Self.pendingFullScreenIDs.remove(projectID) != nil {
-                if !window.styleMask.contains(.fullScreen) {
-                    window.toggleFullScreen(nil)
-                }
+    @Environment(\.openWindow) private var openWindow
+    @AppStorage("sidebarWidth") private var sidebarWidth: Double = 260
+    @State private var dragStartWidth: Double?
+    @State private var windowWidth: CGFloat = 0
+
+    private var opener: ProjectOpener { ProjectOpener(openWindow: openWindow) }
+
+    var body: some View {
+        HStack(spacing: 0) {
+            if controller.isSidebarVisible {
+                blankSidebar
+                    .frame(width: shownSidebarWidth)
+                    .overlay(alignment: .trailing) { resizeHandle }
+                    .transition(.move(edge: .leading).combined(with: .opacity))
+            }
+
+            editorCardArea
+        }
+        .opacity(controller.isSettingsVisible ? 0 : 1)
+        .allowsHitTesting(!controller.isSettingsVisible)
+        .accessibilityHidden(controller.isSettingsVisible)
+        .overlay {
+            if controller.isSettingsVisible {
+                SettingsView(onClose: { controller.hideSettings() })
+                    .transition(.asymmetric(
+                        insertion: .scale(scale: 0.98).combined(with: .opacity),
+                        removal: .scale(scale: 0.98).combined(with: .opacity)
+                    ))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        return view
+        .animation(Chrome.panelSlide, value: controller.isSettingsVisible)
+        .ignoresSafeArea(.container, edges: .top)
+        .frame(minWidth: WorkspaceLayout.windowMinWidth, minHeight: 400)
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { windowWidth = $0 }
+        .containerBackground(for: .window) {
+            WindowBackgroundView()
+        }
+        .navigationTitle("Silica")
+        .background(EmptyWindowTracker(controller: controller))
+        .onAppear {
+            controller.onOpenProject = onOpenInPlace
+        }
     }
 
-    func updateNSView(_ nsView: NSView, context: Context) {
-        DispatchQueue.main.async { [weak nsView] in
-            guard let window = nsView?.window else { return }
-            window.tabbingMode = .disallowed
+    private var blankSidebar: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 0) {
+                Spacer(minLength: 8)
+                Button {
+                    controller.toggleSidebar()
+                } label: {
+                    Image(systemName: "sidebar.left")
+                }
+                .buttonStyle(.titleBarIcon)
+                .foregroundStyle(.secondary)
+                .liquidGlassTooltip("Hide Sidebar (⌃⌘S)")
+            }
+            .frame(height: WorkspaceLayout.titleBarHeight)
+            .padding(.leading, controller.isFullScreen ? 12 : WorkspaceLayout.trafficLightsWidth)
+            .padding(.trailing, 4)
+            .animation(.smooth(duration: 0.25), value: controller.isFullScreen)
+
+            Spacer(minLength: 0)
+        }
+    }
+
+    private var editorCardArea: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                if !controller.isSidebarVisible {
+                    Color.clear.frame(width: controller.isFullScreen ? 12 : WorkspaceLayout.trafficLightsWidth)
+                        .animation(.smooth(duration: 0.25), value: controller.isFullScreen)
+                    Button {
+                        controller.toggleSidebar()
+                    } label: {
+                        Image(systemName: "sidebar.left")
+                    }
+                    .buttonStyle(.titleBarIcon)
+                    .foregroundStyle(.secondary)
+                    .liquidGlassTooltip("Show Sidebar (⌃⌘S)")
+                }
+
+                Spacer(minLength: 0)
+
+                Button {
+                    controller.toggleSettings()
+                } label: {
+                    Image(systemName: "gearshape")
+                }
+                .buttonStyle(.titleBarIcon)
+                .foregroundStyle(controller.isSettingsVisible ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary))
+                .liquidGlassTooltip("Settings (⌘,)")
+                .padding(.trailing, WorkspaceLayout.cardInset + 4)
+            }
+            .frame(height: WorkspaceLayout.titleBarHeight)
+            .zIndex(100)
+
+            WelcomeContentView(
+                onChooseProject: { opener.chooseAndOpen() },
+                onOpenRecent: { opener.open($0) },
+                onOpenClonedURL: { opener.open(url: $0) },
+                onDropURL: { url in
+                    ExternalOpener.shared.openWindow = openWindow
+                    ExternalOpener.shared.open([url])
+                },
+                dropCornerRadius: WorkspaceLayout.cardCornerRadius,
+                centeredInContainer: true
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .workspaceCard()
+            .padding(.leading, controller.isSidebarVisible ? 0 : WorkspaceLayout.cardInset)
+            .padding(.trailing, WorkspaceLayout.cardInset)
+            .padding(.bottom, WorkspaceLayout.cardInset)
+        }
+        .frame(minWidth: WorkspaceLayout.editorMinWidth)
+    }
+
+    private var widestSidebar: Double {
+        let range = WorkspaceLayout.sidebarWidthRange
+        guard windowWidth > 0 else { return range.upperBound }
+        return min(max(windowWidth - WorkspaceLayout.editorMinWidth, range.lowerBound), range.upperBound)
+    }
+
+    private var shownSidebarWidth: Double {
+        min(max(sidebarWidth, WorkspaceLayout.sidebarWidthRange.lowerBound), widestSidebar)
+    }
+
+    private var resizeHandle: some View {
+        Color.clear
+            .frame(width: 8)
+            .contentShape(.rect)
+            .offset(x: 4)
+            .pointerStyle(.frameResize(position: .trailing))
+            .gesture(
+                DragGesture(minimumDistance: 1, coordinateSpace: .global)
+                    .onChanged { value in
+                        let start = dragStartWidth ?? shownSidebarWidth
+                        dragStartWidth = start
+                        let proposed = start + value.translation.width
+                        if proposed < WorkspaceLayout.sidebarWidthRange.lowerBound - 40 {
+                            controller.toggleSidebar()
+                            dragStartWidth = nil
+                            sidebarWidth = max(start, WorkspaceLayout.sidebarWidthRange.lowerBound)
+                            return
+                        }
+                        sidebarWidth = min(max(proposed, WorkspaceLayout.sidebarWidthRange.lowerBound), widestSidebar)
+                    }
+                    .onEnded { value in
+                        if let start = dragStartWidth {
+                            let proposed = start + value.translation.width
+                            if proposed < WorkspaceLayout.sidebarWidthRange.lowerBound - 40 {
+                                controller.toggleSidebar()
+                                sidebarWidth = max(start, WorkspaceLayout.sidebarWidthRange.lowerBound)
+                            }
+                        }
+                        dragStartWidth = nil
+                    }
+            )
+    }
+}
+
+/// Prevents tab merging in fullscreen mode and seamlessly promotes new windows to fullscreen when needed.
+struct WorkspaceWindowConfigurator: NSViewRepresentable {
+    let target: WorkspaceTarget?
+    static var pendingFullScreenTargets: Set<WorkspaceTarget> = []
+
+    func makeNSView(context: Context) -> ConfiguratorView {
+        ConfiguratorView(target: target)
+    }
+
+    func updateNSView(_ nsView: ConfiguratorView, context: Context) {
+        nsView.target = target
+        nsView.applyConfigurationIfNeeded()
+    }
+
+    final class ConfiguratorView: NSView {
+        var target: WorkspaceTarget?
+        private var didConfigureFullscreen = false
+
+        init(target: WorkspaceTarget?) {
+            self.target = target
+            super.init(frame: .zero)
+        }
+
+        @available(*, unavailable)
+        required init?(coder: NSCoder) {
+            fatalError("init(coder:) has not been implemented")
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            applyConfigurationIfNeeded()
+        }
+
+        func applyConfigurationIfNeeded() {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, let window = self.window else { return }
+                window.tabbingMode = .disallowed
+                window.collectionBehavior.insert(.fullScreenPrimary)
+                if !self.didConfigureFullscreen,
+                   let target = self.target,
+                   WorkspaceWindowConfigurator.pendingFullScreenTargets.remove(target) != nil {
+                    self.didConfigureFullscreen = true
+                    if !window.styleMask.contains(.fullScreen) {
+                        window.toggleFullScreen(nil)
+                    }
+                }
+            }
         }
     }
 }

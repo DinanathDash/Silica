@@ -559,7 +559,9 @@ private struct GitControlsSettingsPane: View {
     @Bindable private var settings = EditorSettings.shared
     private var gitHub = GitHubProfileCache.shared
     @State private var gitVersion: String = ""
-    @State private var cloneDirectory: String = UserDefaults.standard.string(forKey: "GitHubCloneDirectory") ?? ("~/Documents/Projects" as NSString).expandingTildeInPath
+    @State private var isShowingCloneSheet = false
+    @State private var showsTokenInput = false
+    @State private var tokenInput = ""
 
     @Environment(\.openWindow) private var openWindow
 
@@ -577,12 +579,11 @@ private struct GitControlsSettingsPane: View {
                             )
                             .frame(width: 32, height: 32)
 
-
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(gitHub.displayName ?? user)
                                     .font(.system(size: 13, weight: .semibold))
                                     .foregroundStyle(Chrome.primaryText)
-                                Text("@\(user), using the GitHub CLI login")
+                                Text(accountDetail(user: user))
                                     .font(.subheadline)
                                     .foregroundStyle(Chrome.secondaryText)
                             }
@@ -594,29 +595,15 @@ private struct GitControlsSettingsPane: View {
                             }
                             .glassButtonStyle()
                             .controlSize(.small)
+
+                            Button("Disconnect") {
+                                gitHub.disconnect()
+                            }
+                            .glassButtonStyle()
+                            .controlSize(.small)
                         }
                         .padding(.horizontal, 16)
                         .padding(.vertical, 11)
-
-                        ChromeRowDivider()
-
-                        ChromeRow(title: "Clone a repository", detail: "Clone one of your repositories and open in Silica.") {
-                            Button("Clone…") {
-                                showClonePrompt()
-                            }
-                            .glassButtonStyle()
-                            .controlSize(.small)
-                        }
-
-                        ChromeRowDivider()
-
-                        ChromeRow(title: "Clone into", detail: (cloneDirectory as NSString).abbreviatingWithTildeInPath) {
-                            Button("Change…") {
-                                chooseCloneDirectory()
-                            }
-                            .glassButtonStyle()
-                            .controlSize(.small)
-                        }
                     } else if gitHub.isChecking {
                         HStack(spacing: 8) {
                             ProgressView().controlSize(.small)
@@ -637,14 +624,73 @@ private struct GitControlsSettingsPane: View {
                             Text("Log in with GitHub CLI in terminal: `gh auth login`")
                                 .font(.system(size: 11, design: .monospaced))
                                 .foregroundStyle(Chrome.secondaryText)
-                            Button("Check Status") {
-                                Task { await gitHub.checkStatus(force: true) }
+
+                            HStack(spacing: 8) {
+                                Button(gitHub.cliIsSignedIn ? "Use GitHub CLI login" : "Check Status") {
+                                    Task { await gitHub.useGitHubCLI() }
+                                }
+                                .glassButtonStyle()
+                                .controlSize(.small)
+
+                                Button("Use a token…") {
+                                    withAnimation(.snappy(duration: 0.18)) {
+                                        showsTokenInput.toggle()
+                                    }
+                                }
+                                .glassButtonStyle()
+                                .controlSize(.small)
                             }
-                            .glassButtonStyle()
-                            .controlSize(.small)
+
+                            if showsTokenInput {
+                                HStack(spacing: 8) {
+                                    SecureField("Personal access token", text: $tokenInput)
+                                        .textFieldStyle(.plain)
+                                        .padding(8)
+                                        .background(Chrome.overlay(0.06), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                    Button("Connect") {
+                                        let value = tokenInput
+                                        Task {
+                                            await gitHub.connect(token: value)
+                                            if gitHub.isConnected {
+                                                tokenInput = ""
+                                                showsTokenInput = false
+                                            }
+                                        }
+                                    }
+                                    .glassButtonStyle()
+                                    .controlSize(.small)
+                                    .disabled(tokenInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                                }
+                            }
+
+                            if let err = gitHub.connectionError {
+                                Text(verbatim: err)
+                                    .font(.caption)
+                                    .foregroundStyle(.red)
+                            }
                         }
                         .padding(.horizontal, 16)
                         .padding(.bottom, 11)
+                    }
+
+                    ChromeRowDivider()
+
+                    ChromeRow(title: "Clone a repository", detail: "Clone one of your repositories or paste a URL and open in Silica.") {
+                        Button("Clone…") {
+                            isShowingCloneSheet = true
+                        }
+                        .glassButtonStyle()
+                        .controlSize(.small)
+                    }
+
+                    ChromeRowDivider()
+
+                    ChromeRow(title: "Clone into", detail: (gitHub.cloneDirectoryPath as NSString).abbreviatingWithTildeInPath) {
+                        Button("Change…") {
+                            GitHubCloneDirectoryPicker.choose()
+                        }
+                        .glassButtonStyle()
+                        .controlSize(.small)
                     }
                 }
             }
@@ -668,138 +714,32 @@ private struct GitControlsSettingsPane: View {
                 }
             }
         }
+        .sheet(isPresented: $isShowingCloneSheet) {
+            GitHubCloneSheet { clonedURL in
+                ProjectOpener(openWindow: openWindow).open(url: clonedURL)
+            }
+        }
         .task {
             loadGitVersion()
             await gitHub.checkStatus(force: false)
         }
     }
 
+    private func accountDetail(user: String) -> String {
+        switch gitHub.tokenSource {
+        case .token: return "@\(user), saved in your Keychain"
+        case .githubCLI, nil: return "@\(user), using the GitHub CLI login"
+        }
+    }
+
     private func loadGitVersion() {
         Task {
-            let res = await GitRunner.shared.run(arguments: ["--version"], in: URL(filePath: NSHomeDirectory()))
+            let res = await GitRunner.shared.run(arguments: ["--version"], in: URL(filePath: RealHome.path))
             await MainActor.run {
                 gitVersion = res.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
             }
         }
     }
-
-    private func chooseCloneDirectory() {
-        let panel = NSOpenPanel()
-        panel.canChooseDirectories = true
-        panel.canChooseFiles = false
-        panel.canCreateDirectories = true
-        panel.prompt = "Select"
-        panel.message = "Choose default folder to clone GitHub repositories into"
-        if panel.runModal() == .OK, let url = panel.url {
-            let path = url.path(percentEncoded: false)
-            self.cloneDirectory = path
-            UserDefaults.standard.set(path, forKey: "GitHubCloneDirectory")
-        }
-    }
-
-    private func showClonePrompt() {
-        let alert = NSAlert()
-        alert.messageText = "Clone from GitHub"
-        alert.informativeText = "Enter repository URL (e.g., https://github.com/owner/repo) or repository name (owner/repo):"
-        alert.addButton(withTitle: "Clone")
-        alert.addButton(withTitle: "Cancel")
-
-        let input = NSTextField(frame: NSRect(x: 0, y: 0, width: 300, height: 24))
-        input.placeholderString = "owner/repo"
-        alert.accessoryView = input
-
-        if alert.runModal() == .alertFirstButtonReturn {
-            let repoStr = input.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !repoStr.isEmpty else { return }
-            let fullURL = repoStr.hasPrefix("https://") || repoStr.hasPrefix("git@")
-                ? repoStr
-                : "https://github.com/\(repoStr).git"
-            let repoName = (repoStr as NSString).lastPathComponent.replacingOccurrences(of: ".git", with: "")
-            let targetDir = URL(filePath: cloneDirectory).appendingPathComponent(repoName)
-
-            Task {
-                let res = await GitRunner.shared.run(arguments: ["clone", fullURL, targetDir.path(percentEncoded: false)], in: URL(filePath: cloneDirectory))
-                await MainActor.run {
-                    if res.isSuccess {
-                        ProjectOpener(openWindow: openWindow).open(url: targetDir)
-                    } else {
-                        let errAlert = NSAlert()
-                        errAlert.alertStyle = .warning
-                        errAlert.messageText = "Clone Failed"
-                        errAlert.informativeText = res.stderr.isEmpty ? "Could not clone repository." : res.stderr
-                        errAlert.runModal()
-                    }
-                }
-            }
-        }
-    }
 }
 
-/// In-memory and persistent cache for the authenticated GitHub user profile.
-@MainActor @Observable
-final class GitHubProfileCache {
-    static let shared = GitHubProfileCache()
-
-    var user: String? {
-        didSet { UserDefaults.standard.set(user, forKey: "cachedGitHubUser") }
-    }
-    var displayName: String? {
-        didSet { UserDefaults.standard.set(displayName, forKey: "cachedGitHubDisplayName") }
-    }
-    var avatarURL: URL? {
-        didSet { UserDefaults.standard.set(avatarURL?.absoluteString, forKey: "cachedGitHubAvatarURL") }
-    }
-    var isChecking = false
-
-    init() {
-        self.user = UserDefaults.standard.string(forKey: "cachedGitHubUser")
-        self.displayName = UserDefaults.standard.string(forKey: "cachedGitHubDisplayName")
-        if let str = UserDefaults.standard.string(forKey: "cachedGitHubAvatarURL") {
-            self.avatarURL = URL(string: str)
-        }
-    }
-
-    func checkStatus(force: Bool = false) async {
-        guard !isChecking else { return }
-        if !force, user != nil { return }
-        isChecking = true
-        defer { isChecking = false }
-
-        let res = await GitRunner.shared.runGH(arguments: ["auth", "status"], in: URL(filePath: NSHomeDirectory()))
-        let output = res.stdout + res.stderr
-        var foundUser: String?
-        if let range = output.range(of: "account ") {
-            let sub = output[range.upperBound...]
-            let username = sub.split(separator: " ").first?.trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
-            if let username, !username.isEmpty {
-                foundUser = username
-            }
-        }
-
-        var foundAvatarURL: URL?
-        var foundName: String?
-
-        let apiRes = await GitRunner.shared.runGH(arguments: ["api", "user"], in: URL(filePath: NSHomeDirectory()))
-        if apiRes.isSuccess, let data = apiRes.stdout.data(using: .utf8),
-           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-            if let login = json["login"] as? String, !login.isEmpty {
-                foundUser = login
-            }
-            if let name = json["name"] as? String, !name.isEmpty {
-                foundName = name
-            }
-            if let avatarStr = json["avatar_url"] as? String, let url = URL(string: avatarStr) {
-                foundAvatarURL = url
-            }
-        }
-
-        if foundAvatarURL == nil, let user = foundUser {
-            foundAvatarURL = URL(string: "https://github.com/\(user).png?size=96")
-        }
-
-        self.user = foundUser
-        self.avatarURL = foundAvatarURL
-        self.displayName = foundName
-    }
-}
 

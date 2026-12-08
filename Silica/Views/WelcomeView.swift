@@ -3,74 +3,128 @@ import UniformTypeIdentifiers
 
 struct WelcomeView: View {
     @Environment(\.openWindow) private var openWindow
-    @State private var isDropTargeted = false
-
-    private var store: RecentProjectsStore { .shared }
     private var opener: ProjectOpener { ProjectOpener(openWindow: openWindow) }
 
     var body: some View {
-        HStack(spacing: 0) {
-            hero
-                .frame(width: 330)
-            recents
-                .padding(.vertical, 18)
-                .padding(.trailing, 18)
-        }
+        WelcomeContentView(
+            onChooseProject: { opener.chooseAndOpen() },
+            onOpenRecent: { opener.open($0) },
+            onOpenClonedURL: { opener.open(url: $0) },
+            onDropURL: { url in
+                ExternalOpener.shared.openWindow = openWindow
+                ExternalOpener.shared.open([url])
+            }
+        )
         // Up into the hidden title bar, so the recents list runs the window's full
         // height and the hero centers on the whole window.
         .ignoresSafeArea(.container, edges: .top)
         // Behind-window blur for the whole welcome window, unless Settings makes it opaque.
         .containerBackground(for: .window) {
-          WindowBackgroundView()
+            WindowBackgroundView()
+        }
+        .onAppear { ExternalOpener.shared.openWindow = openWindow }
+    }
+}
+
+/// Shared Welcome screen content used by both the Welcome window and empty workspace windows (⇧⌘N).
+struct WelcomeContentView: View {
+    let onChooseProject: () -> Void
+    let onOpenRecent: (RecentProject) -> Void
+    let onOpenClonedURL: (URL) -> Void
+    let onDropURL: (URL) -> Void
+    var dropCornerRadius: CGFloat = 26
+    var centeredInContainer: Bool = false
+
+    @State private var isDropTargeted = false
+    @State private var isShowingCloneSheet = false
+
+    private var store: RecentProjectsStore { .shared }
+
+    var body: some View {
+        Group {
+            if centeredInContainer {
+                GeometryReader { geo in
+                    HStack(spacing: 0) {
+                        hero
+                            .frame(width: geo.size.width < 660 ? 250 : 330)
+                        recents
+                            .padding(.vertical, 18)
+                            .padding(.trailing, 18)
+                    }
+                    .frame(maxWidth: 780, maxHeight: 480)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+            } else {
+                HStack(spacing: 0) {
+                    hero
+                        .frame(width: 330)
+                    recents
+                        .padding(.vertical, 18)
+                        .padding(.trailing, 18)
+                }
+            }
         }
         .overlay {
             if isDropTargeted {
-                RoundedRectangle(cornerRadius: 26)
+                RoundedRectangle(cornerRadius: dropCornerRadius, style: .continuous)
                     .strokeBorder(Color.accentColor, style: StrokeStyle(lineWidth: 3, dash: [10, 6]))
                     .padding(8)
                     .allowsHitTesting(false)
             }
         }
         .onDrop(of: [.fileURL], isTargeted: $isDropTargeted, perform: handleDrop)
-        .onAppear { ExternalOpener.shared.openWindow = openWindow }
+        .sheet(isPresented: $isShowingCloneSheet) {
+            GitHubCloneSheet { clonedURL in
+                onOpenClonedURL(clonedURL)
+            }
+        }
     }
 
     // MARK: Hero
 
     private var hero: some View {
         VStack(spacing: 0) {
-            Spacer(minLength: 40)
+            Spacer(minLength: 24)
 
             // The app icon, which carries its own margin and shadow.
             Image(nsImage: NSApp.applicationIconImage)
                 .resizable()
                 .interpolation(.high)
-                .frame(width: 128, height: 128)
+                .frame(width: 112, height: 112)
 
             Text("Silica")
                 .font(.system(size: 30, weight: .bold))
-                .padding(.top, 10)
+                .padding(.top, 8)
 
             Text("Version \(Bundle.main.shortVersion)")
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .padding(.top, 4)
 
-            Spacer(minLength: 28)
+            Spacer(minLength: 18)
 
             VStack(spacing: 10) {
-                Button {
-                    opener.chooseAndOpen()
-                } label: {
+                Button(action: onChooseProject) {
                     Label("Open Project…", systemImage: "folder.badge.plus")
                         .frame(maxWidth: .infinity)
                 }
                 .glassButtonStyle(prominent: true)
                 .keyboardShortcut("o")
 
+                Button {
+                    isShowingCloneSheet = true
+                } label: {
+                    HStack(spacing: 6) {
+                        SourceControlIcon(type: .github, size: 14)
+                        Text("Clone from GitHub…")
+                    }
+                    .frame(maxWidth: .infinity)
+                }
+                .glassButtonStyle()
+
                 if let last = store.projects.first {
                     Button {
-                        opener.open(last)
+                        onOpenRecent(last)
                     } label: {
                         Label("Reopen “\(last.name)”", systemImage: "arrow.uturn.backward")
                             .lineLimit(1)
@@ -86,9 +140,9 @@ struct WelcomeView: View {
             Text("or drop a project folder anywhere in this window")
                 .font(.caption)
                 .foregroundStyle(.tertiary)
-                .padding(.top, 14)
+                .padding(.top, 12)
 
-            Spacer(minLength: 32)
+            Spacer(minLength: 20)
         }
         .padding(.horizontal, 32)
     }
@@ -123,7 +177,7 @@ struct WelcomeView: View {
                     LazyVStack(spacing: 2) {
                         ForEach(store.projects) { project in
                             RecentProjectRow(project: project) {
-                                opener.open(project)
+                                onOpenRecent(project)
                             } remove: {
                                 withAnimation { store.remove(project.id) }
                             }
@@ -143,8 +197,7 @@ struct WelcomeView: View {
         _ = provider.loadObject(ofClass: URL.self) { url, _ in
             guard let url else { return }
             Task { @MainActor in
-                // A folder opens as a project; a file in the project it belongs to.
-                ExternalOpener.shared.open([url])
+                onDropURL(url)
             }
         }
         return true

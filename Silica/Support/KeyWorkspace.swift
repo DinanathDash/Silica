@@ -68,14 +68,34 @@ final class KeyWorkspace: ObservableObject {
                 return nil
             }
             // Escape to close Settings panel when open
-            if event.keyCode == 53, let workspace = self?.current, workspace.isSettingsVisible,
+            if event.keyCode == 53,
                flags.isEmpty, !((event.window?.firstResponder as? NSTextView)?.isFieldEditor ?? false) {
-                workspace.hideSettings()
-                return nil
+                if let workspace = self?.current, workspace.isSettingsVisible {
+                    workspace.hideSettings()
+                    return nil
+                }
+                if let empty = KeyEmptyWindow.shared.current, empty.isSettingsVisible {
+                    empty.hideSettings()
+                    return nil
+                }
             }
-            // ⌘, to toggle integrated Settings in active workspace
-            if flags == .command, event.charactersIgnoringModifiers == ",", let workspace = self?.current {
-                workspace.toggleSettings()
+            // ⌘, to toggle integrated Settings in active workspace or empty window
+            if flags == .command, event.charactersIgnoringModifiers == "," {
+                if let workspace = self?.current {
+                    workspace.toggleSettings()
+                    return nil
+                }
+                if let empty = KeyEmptyWindow.shared.current {
+                    empty.toggleSettings()
+                    return nil
+                }
+            }
+            // ⌃⌘S to toggle blank sidebar in active empty window
+            if flags == [.control, .command], event.charactersIgnoringModifiers?.lowercased() == "s",
+               let empty = KeyEmptyWindow.shared.current, self?.current == nil {
+                DispatchQueue.main.async {
+                    empty.toggleSidebar()
+                }
                 return nil
             }
             // ⌃⇧G to toggle Source Control sidebar
@@ -139,6 +159,16 @@ final class KeyWorkspace: ObservableObject {
                         }
                     }
                 }
+            }
+            // ⇧⌘N opens a new empty workspace window regardless of which window or view is focused.
+            if flags == [.command, .shift],
+               event.window?.attachedSheet == nil, NSApp.modalWindow == nil,
+               event.charactersIgnoringModifiers?.lowercased() == "n",
+               let openWindow = ExternalOpener.shared.openWindow {
+                DispatchQueue.main.async {
+                    ProjectOpener(openWindow: openWindow).openNewEmptyWindow()
+                }
+                return nil
             }
             guard flags == [.command, .shift], let workspace = self?.current,
                   // Not while a sheet or alert is up.
@@ -273,3 +303,140 @@ struct KeyWindowTracker: NSViewRepresentable {
         }
     }
 }
+
+/// Controller for an open empty workspace window (⇧⌘N) before a folder is opened.
+@Observable
+final class EmptyWindowController {
+    var isSidebarVisible = true
+    var isFullScreen = false
+    var isSettingsVisible = false
+    @ObservationIgnored weak var window: NSWindow?
+    @ObservationIgnored var onOpenProject: ((RecentProject.ID, URL) -> Void)?
+
+    func toggleSidebar() {
+        withAnimation(.snappy) { isSidebarVisible.toggle() }
+    }
+
+    func toggleSettings() {
+        withAnimation(Chrome.panelSlide) { isSettingsVisible.toggle() }
+    }
+
+    func hideSettings() {
+        guard isSettingsVisible else { return }
+        withAnimation(Chrome.panelSlide) { isSettingsVisible = false }
+    }
+
+    func openProjectInPlace(projectID: RecentProject.ID, url: URL) {
+        onOpenProject?(projectID, url)
+    }
+}
+
+/// Tracks the empty workspace window whose window is currently key.
+final class KeyEmptyWindow: ObservableObject {
+    static let shared = KeyEmptyWindow()
+    weak var current: EmptyWindowController? {
+        didSet {
+            objectWillChange.send()
+        }
+    }
+    private init() {}
+}
+
+struct EmptyWindowTracker: NSViewRepresentable {
+    let controller: EmptyWindowController
+
+    func makeNSView(context: Context) -> TrackerView {
+        TrackerView(controller: controller)
+    }
+
+    func updateNSView(_ nsView: TrackerView, context: Context) {
+        nsView.controller = controller
+    }
+
+    final class TrackerView: NSView {
+        weak var controller: EmptyWindowController?
+
+        init(controller: EmptyWindowController) {
+            self.controller = controller
+            super.init(frame: .zero)
+        }
+
+        @available(*, unavailable)
+        required init?(coder: NSCoder) {
+            fatalError("init(coder:) has not been implemented")
+        }
+
+        deinit {
+            NotificationCenter.default.removeObserver(self)
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            NotificationCenter.default.removeObserver(self)
+            guard let window else { return }
+            controller?.window = window
+            controller?.isFullScreen = window.styleMask.contains(.fullScreen)
+            NotificationCenter.default.addObserver(
+                self, selector: #selector(keyStateDidChange),
+                name: NSWindow.didBecomeKeyNotification, object: window
+            )
+            NotificationCenter.default.addObserver(
+                self, selector: #selector(keyStateDidChange),
+                name: NSWindow.didResignKeyNotification, object: window
+            )
+            NotificationCenter.default.addObserver(
+                self, selector: #selector(fullScreenStateDidChange),
+                name: NSWindow.didEnterFullScreenNotification, object: window
+            )
+            NotificationCenter.default.addObserver(
+                self, selector: #selector(fullScreenStateDidChange),
+                name: NSWindow.didExitFullScreenNotification, object: window
+            )
+            NotificationCenter.default.addObserver(
+                self, selector: #selector(fullScreenStateDidChange),
+                name: NSWindow.willEnterFullScreenNotification, object: window
+            )
+            NotificationCenter.default.addObserver(
+                self, selector: #selector(fullScreenStateDidChange),
+                name: NSWindow.willExitFullScreenNotification, object: window
+            )
+            if window.isKeyWindow { keyStateDidChange() }
+        }
+
+        @objc private func fullScreenStateDidChange(_ notification: Notification) {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, let controller = self.controller, let window = self.window else { return }
+                let isEntering = notification.name == NSWindow.willEnterFullScreenNotification || notification.name == NSWindow.didEnterFullScreenNotification
+                let isExiting = notification.name == NSWindow.willExitFullScreenNotification || notification.name == NSWindow.didExitFullScreenNotification
+                let isFS: Bool
+                if isEntering {
+                    isFS = true
+                } else if isExiting {
+                    isFS = false
+                } else {
+                    isFS = window.styleMask.contains(.fullScreen)
+                }
+                if controller.isFullScreen != isFS {
+                    withAnimation(.smooth(duration: 0.25)) {
+                        controller.isFullScreen = isFS
+                    }
+                }
+            }
+        }
+
+        @objc private func keyStateDidChange() {
+            DispatchQueue.main.async { [weak self] in self?.publishKeyState() }
+        }
+
+        private func publishKeyState() {
+            guard let controller else { return }
+            let key = KeyEmptyWindow.shared
+            if window?.isKeyWindow == true {
+                if key.current !== controller { key.current = controller }
+            } else if key.current === controller {
+                key.current = nil
+            }
+        }
+    }
+}
+

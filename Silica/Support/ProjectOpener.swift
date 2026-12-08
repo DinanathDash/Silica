@@ -1,7 +1,12 @@
 import AppKit
 import SwiftUI
 
-/// Shared "open a project" flow used by the welcome window and the menu bar.
+enum WorkspaceTarget: Codable, Hashable, Sendable {
+    case project(RecentProject.ID)
+    case empty(UUID)
+}
+
+/// Shared "open a project" flow used by the welcome window, empty windows, and the menu bar.
 struct ProjectOpener {
     let openWindow: OpenWindowAction
 
@@ -22,13 +27,23 @@ struct ProjectOpener {
         ExternalOpener.shared.open(panel.urls)
     }
 
+    private var activeHostWindow: NSWindow? {
+        let key = NSApp.keyWindow
+        return key?.sheetParent ?? key ?? NSApp.mainWindow
+    }
+
     func open(url: URL) {
         do {
             let project = try store.register(url)
-            if NSApp.keyWindow?.styleMask.contains(.fullScreen) == true {
-                WorkspaceWindowConfigurator.pendingFullScreenIDs.insert(project.id)
+            if let emptyWindow = KeyEmptyWindow.shared.current,
+               emptyWindow.window === activeHostWindow {
+                emptyWindow.openProjectInPlace(projectID: project.id, url: url)
+                return
             }
-            openWindow(id: WindowID.workspace, value: project.id)
+            if activeHostWindow?.styleMask.contains(.fullScreen) == true {
+                WorkspaceWindowConfigurator.pendingFullScreenTargets.insert(.project(project.id))
+            }
+            openWindow(id: WindowID.workspace, value: WorkspaceTarget.project(project.id))
         } catch {
             NSAlert(error: error).runModal()
         }
@@ -41,10 +56,15 @@ struct ProjectOpener {
                 throw CocoaError(.fileNoSuchFile)
             }
             store.markOpened(project.id)
-            if NSApp.keyWindow?.styleMask.contains(.fullScreen) == true {
-                WorkspaceWindowConfigurator.pendingFullScreenIDs.insert(project.id)
+            if let emptyWindow = KeyEmptyWindow.shared.current,
+               emptyWindow.window === activeHostWindow {
+                emptyWindow.openProjectInPlace(projectID: project.id, url: url)
+                return
             }
-            openWindow(id: WindowID.workspace, value: project.id)
+            if activeHostWindow?.styleMask.contains(.fullScreen) == true {
+                WorkspaceWindowConfigurator.pendingFullScreenTargets.insert(.project(project.id))
+            }
+            openWindow(id: WindowID.workspace, value: WorkspaceTarget.project(project.id))
         } catch {
             let alert = NSAlert()
             alert.messageText = "“\(project.name)” couldn’t be opened."
@@ -55,6 +75,14 @@ struct ProjectOpener {
                 store.remove(project.id)
             }
         }
+    }
+
+    func openNewEmptyWindow() {
+        let target = WorkspaceTarget.empty(UUID())
+        if activeHostWindow?.styleMask.contains(.fullScreen) == true {
+            WorkspaceWindowConfigurator.pendingFullScreenTargets.insert(target)
+        }
+        openWindow(id: WindowID.workspace, value: target)
     }
 }
 

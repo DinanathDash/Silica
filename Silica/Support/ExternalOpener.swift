@@ -82,7 +82,7 @@ final class ExternalOpener {
         do {
             let project = try RecentProjectsStore.shared.register(Self.projectFolder(for: url))
             pendingFiles[project.id, default: []].append(url)
-            openWindow(id: WindowID.workspace, value: project.id)
+            openWindow(id: WindowID.workspace, value: WorkspaceTarget.project(project.id))
         } catch {
             NSAlert(error: error).runModal()
         }
@@ -97,6 +97,13 @@ final class ExternalOpener {
         }
         workspace.open(target)
         workspace.reveal(target)
+    }
+
+    func openWorkspace(forProjectURL url: URL) -> WorkspaceModel? {
+        let normalized = url.resolvingSymlinksInPath().standardizedFileURL
+        return workspaces
+            .compactMap(\.workspace)
+            .first { $0.rootURL.resolvingSymlinksInPath().standardizedFileURL == normalized }
     }
 
     /// The open project with the deepest root above `url`.

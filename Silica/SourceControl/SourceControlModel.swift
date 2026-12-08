@@ -137,6 +137,7 @@ final class SourceControlModel {
             commits = []
             branches = []
             branchName = nil
+            historyBranch = nil
             stashCount = 0
             return
         }
@@ -155,6 +156,7 @@ final class SourceControlModel {
     // MARK: - Status & Diff Stats
 
     private func loadStatus() async {
+        let previousBranch = self.branchName
         let branchResult = await runner.run(arguments: ["branch", "--show-current"], in: rootURL)
         let rawBranch = branchResult.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
         if !rawBranch.isEmpty {
@@ -162,6 +164,10 @@ final class SourceControlModel {
             self.lastKnownBranch = rawBranch
         } else {
             self.branchName = "HEAD"
+        }
+        if self.branchName != previousBranch, let current = self.branchName {
+            self.historyBranch = current
+            self.currentCommitLimit = self.initialCommitLimit
         }
 
         let remoteResult = await runner.run(arguments: ["config", "--get", "remote.origin.url"], in: rootURL)

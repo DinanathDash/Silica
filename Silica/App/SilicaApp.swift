@@ -32,8 +32,8 @@ struct SilicaApp: App {
         // this, SwiftUI also brings up this window for each of them.
         .handlesExternalEvents(matching: [])
 
-        WindowGroup("Workspace", id: WindowID.workspace, for: RecentProject.ID.self) { $projectID in
-            WorkspaceWindow(projectID: projectID)
+        WindowGroup("Workspace", id: WindowID.workspace, for: WorkspaceTarget.self) { $target in
+            WorkspaceWindow(target: target)
         }
         .defaultSize(width: 1180, height: 760)
         .windowStyle(.hiddenTitleBar)

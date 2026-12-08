@@ -40,19 +40,37 @@ struct SourceControlHistoryView: View {
                 searchBar
 
                 Menu {
-                    Button("All Branches (Graph)") {
-                        Task { await model.setHistoryBranch(nil) }
+                    let currentBranch = model.branchName ?? "HEAD"
+                    Button {
+                        Task { await model.setHistoryBranch(currentBranch) }
+                    } label: {
+                        if model.historyBranch == currentBranch {
+                            Label("Current (\(currentBranch))", systemImage: "checkmark")
+                        } else {
+                            Text("Current (\(currentBranch))")
+                        }
                     }
-                    Divider()
-                    Button("Current (\(model.branchName ?? "HEAD"))") {
-                        Task { await model.setHistoryBranch(model.branchName ?? "HEAD") }
+                    Button {
+                        Task { await model.setHistoryBranch(nil) }
+                    } label: {
+                        if model.historyBranch == nil {
+                            Label("All Branches (Graph)", systemImage: "checkmark")
+                        } else {
+                            Text("All Branches (Graph)")
+                        }
                     }
                     if !model.branches.isEmpty {
                         Divider()
                         ForEach(model.branches) { branch in
-                            if branch.name != (model.branchName ?? "HEAD") {
-                                Button(branch.name) {
+                            if branch.name != currentBranch {
+                                Button {
                                     Task { await model.setHistoryBranch(branch.name) }
+                                } label: {
+                                    if model.historyBranch == branch.name {
+                                        Label(branch.name, systemImage: "checkmark")
+                                    } else {
+                                        Text(branch.name)
+                                    }
                                 }
                             }
                         }

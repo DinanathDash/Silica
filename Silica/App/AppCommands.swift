@@ -43,6 +43,8 @@ struct AppCommands: Commands {
             Button("Settings…") {
                 if let workspace {
                     workspace.toggleSettings()
+                } else if let empty = KeyEmptyWindow.shared.current {
+                    empty.toggleSettings()
                 } else {
                     openWindow(id: WindowID.settings)
                 }
@@ -54,6 +56,9 @@ struct AppCommands: Commands {
             Button("New File") { workspace?.newUntitledFile() }
                 .keyboardShortcut("n")
                 .disabled(workspace == nil)
+
+            Button("New Window") { opener.openNewEmptyWindow() }
+                .keyboardShortcut("n", modifiers: [.command, .shift])
 
             Button("New File in Project…") { workspace?.beginNewItem(isDirectory: false) }
                 .disabled(workspace == nil)
@@ -122,11 +127,17 @@ struct AppCommands: Commands {
         }
 
         CommandGroup(replacing: .sidebar) {
-            Button(workspace?.isSidebarVisible == false ? "Show Sidebar" : "Hide Sidebar") {
-                workspace?.toggleSidebar()
+            let emptySidebarVisible = KeyEmptyWindow.shared.current?.isSidebarVisible
+            let sidebarVisible = workspace?.isSidebarVisible ?? emptySidebarVisible ?? true
+            Button(sidebarVisible == false ? "Show Sidebar" : "Hide Sidebar") {
+                if let workspace {
+                    workspace.toggleSidebar()
+                } else {
+                    KeyEmptyWindow.shared.current?.toggleSidebar()
+                }
             }
             .keyboardShortcut("s", modifiers: [.control, .command])
-            .disabled(workspace == nil)
+            .disabled(workspace == nil && KeyEmptyWindow.shared.current == nil)
 
             // ⇧⌘E, ⇧⌘F and ⇧⌘S are also handled by KeyWorkspace.installKeyboardShortcuts().
             Button("Explorer") { workspace?.showExplorer() }
