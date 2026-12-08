@@ -30,10 +30,15 @@ final class ExternalOpener {
     private var queued: [URL] = []
     /// Files to open once their project's window has loaded.
     private var pendingFiles: [RecentProject.ID: [URL]] = [:]
+    private var pendingToasts: [RecentProject.ID: WorkspaceModel.Toast] = [:]
     private var workspaces: [WeakWorkspace] = []
 
     private struct WeakWorkspace {
         weak var workspace: WorkspaceModel?
+    }
+
+    func queueToast(_ toast: WorkspaceModel.Toast, for projectID: RecentProject.ID) {
+        pendingToasts[projectID] = toast
     }
 
     func open(_ urls: [URL]) {
@@ -50,6 +55,9 @@ final class ExternalOpener {
         workspaces.append(WeakWorkspace(workspace: workspace))
         for url in pendingFiles.removeValue(forKey: projectID) ?? [] {
             open(url, in: workspace)
+        }
+        if let toast = pendingToasts.removeValue(forKey: projectID) {
+            workspace.showToast(toast.message, title: toast.title, isFailure: toast.isFailure, playSound: false)
         }
     }
 

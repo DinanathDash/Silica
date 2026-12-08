@@ -172,6 +172,14 @@ final class TerminalView: NSView {
         ghostty_render_state_free(renderState)
         (mouseEvent, mouseEncoder, keyEvent, keyEncoder) = (nil, nil, nil, nil)
         (rowCells, rowIterator, renderState) = (nil, nil, nil)
+        lineCache.removeAll()
+        glyphCaches.removeAll()
+        drawCells.removeAll()
+        rowRanges.removeAll()
+        clusters.removeAll()
+        runGlyphs.removeAll()
+        runPositions.removeAll()
+        codepoints.removeAll()
         session = nil
         needsDisplay = true
     }

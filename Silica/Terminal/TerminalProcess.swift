@@ -220,7 +220,17 @@ nonisolated final class TerminalProcess: @unchecked Sendable {
         // shell is told directly too. On the queue that reaps it, so the signal
         // can't reach another process that was given the same id since.
         ioQueue.async { [self] in
-            if !didReap { kill(pid, SIGHUP) }
+            guard !didReap else { return }
+            kill(pid, SIGCONT)
+            kill(pid, SIGHUP)
+            ioQueue.asyncAfter(deadline: .now() + 1.0) { [self] in
+                guard !didReap else { return }
+                kill(pid, SIGTERM)
+                ioQueue.asyncAfter(deadline: .now() + 1.0) { [self] in
+                    guard !didReap else { return }
+                    kill(pid, SIGKILL)
+                }
+            }
         }
     }
 

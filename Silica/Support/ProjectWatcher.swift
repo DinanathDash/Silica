@@ -3,25 +3,29 @@ import Foundation
 
 /// Reports changes anywhere under a project folder (FSEvents), batched over a
 /// short delay so a `git checkout` or a build arrives as one callback.
-final class ProjectWatcher {
+nonisolated final class ProjectWatcher: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "com.hieudinh.Silica.fsevents", qos: .utility)
+    private let lock = NSLock()
     private var stream: FSEventStreamRef?
-    private let onChange: () -> Void
+    private var isStopped = false
+    private let onChange: @MainActor @Sendable () -> Void
 
     /// `onChange` runs on the main queue.
-    init(url: URL, onChange: @escaping () -> Void) {
+    init(url: URL, onChange: @escaping @MainActor @Sendable () -> Void) {
         self.onChange = onChange
 
         var context = FSEventStreamContext(
             version: 0,
-            // Released in `stop()`, so the stream never outlives its watcher.
+            // Released in `stop()` on `queue`, so the stream never outlives its watcher.
             info: Unmanaged.passRetained(self).toOpaque(),
             retain: nil, release: nil, copyDescription: nil
         )
-        let callback: FSEventStreamCallback = { _, info, count, paths, _, _ in
+        let callback: FSEventStreamCallback = { _, info, _, paths, _, _ in
             guard let info else { return }
             let watcher = Unmanaged<ProjectWatcher>.fromOpaque(info).takeUnretainedValue()
+            guard !watcher.stopped else { return }
             let changed = (unsafeBitCast(paths, to: NSArray.self) as? [String]) ?? []
-            MainActor.assumeIsolated { watcher.handle(changed) }
+            watcher.handle(changed)
         }
         guard let stream = FSEventStreamCreate(
             nil, callback, &context,
@@ -34,34 +38,60 @@ final class ProjectWatcher {
             return
         }
         self.stream = stream
-        FSEventStreamSetDispatchQueue(stream, .main)
+        FSEventStreamSetDispatchQueue(stream, queue)
         FSEventStreamStart(stream)
     }
 
+    private var stopped: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return isStopped
+    }
+
     func stop() {
-        guard let stream else { return }
-        self.stream = nil
-        FSEventStreamStop(stream)
-        FSEventStreamInvalidate(stream)
-        FSEventStreamRelease(stream)
-        Unmanaged.passUnretained(self).release()
+        lock.lock()
+        guard !isStopped else {
+            lock.unlock()
+            return
+        }
+        isStopped = true
+        let streamToClose = stream
+        stream = nil
+        lock.unlock()
+
+        guard let streamToClose else { return }
+        queue.async {
+            FSEventStreamStop(streamToClose)
+            FSEventStreamInvalidate(streamToClose)
+            FSEventStreamRelease(streamToClose)
+            Unmanaged.passUnretained(self).release()
+        }
     }
 
     private func handle(_ paths: [String]) {
-        // Trigger on working tree changes as well as git state mutations (index, HEAD, branch refs)
-        let hasGitStateChange = paths.contains { path in
-            path.hasSuffix("/.git") ||
-            path.hasSuffix("/.git/") ||
-            path.contains("/.git/index") ||
-            path.contains("/.git/HEAD") ||
-            path.contains("/.git/refs") ||
-            path.contains("/.git/packed-refs")
+        guard !stopped else { return }
+        // Trigger on working tree changes or git state mutations; ignore git object/log churn and build folders.
+        let hasRelevantChange = paths.contains { path in
+            if path.contains("/.git/") || path.hasSuffix("/.git") {
+                return path.hasSuffix("/.git")
+                    || path.hasSuffix("/.git/")
+                    || path.contains("/.git/index")
+                    || path.contains("/.git/HEAD")
+                    || path.contains("/.git/refs")
+                    || path.contains("/.git/packed-refs")
+            }
+            if path.contains("/node_modules/")
+                || path.contains("/.build/")
+                || path.contains("/DerivedData/")
+                || path.hasSuffix("/.DS_Store") {
+                return false
+            }
+            return true
         }
-        let hasWorkingTreeChange = paths.contains { path in
-            !path.contains("/.git/") && !path.hasSuffix("/.git")
-        }
-        if hasWorkingTreeChange || hasGitStateChange {
-            onChange()
+        guard hasRelevantChange, !stopped else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !self.stopped else { return }
+            MainActor.assumeIsolated { self.onChange() }
         }
     }
 }

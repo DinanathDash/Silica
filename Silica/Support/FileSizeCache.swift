@@ -8,7 +8,11 @@ final class FileSizeCache {
     static let shared = FileSizeCache()
 
     private var cache: [URL: (size: Int64, date: Date)] = [:]
+    private var shallowCountCache: [URL: (count: Int, date: Date)] = [:]
     private var inFlight: Set<URL> = []
+    private var pendingQueue: [URL] = []
+    private var activeScans = 0
+    private let maxConcurrentScans = 3
     private let cacheLifetime: TimeInterval = 300 // 5 minutes cache
 
     func formattedSize(for node: FileNode, isHoveredOrSelected: Bool) -> String? {
@@ -33,37 +37,57 @@ final class FileSizeCache {
             return ByteCountFormatter.string(fromByteCount: cached.size, countStyle: .file)
         }
 
-        // Calculate in background actor if not already computing
         requestDirectorySize(for: node.url)
 
-        // Show immediate shallow items count as placeholder while background size calculates
-        if let count = (try? FileManager.default.contentsOfDirectory(atPath: node.url.path(percentEncoded: false)))?.count {
-            return "\(count) item\(count == 1 ? "" : "s")"
+        if let shallow = shallowCountCache[node.url], Date().timeIntervalSince(shallow.date) < cacheLifetime {
+            return "\(shallow.count) item\(shallow.count == 1 ? "" : "s")"
         }
         return nil
     }
 
     private func pruneIfNeeded() {
-        guard cache.count > 500 else { return }
         let now = Date()
-        cache = cache.filter { now.timeIntervalSince($0.value.date) < cacheLifetime }
-        if cache.count > 1000 {
-            let toKeep = cache.sorted { $0.value.date > $1.value.date }.prefix(500)
-            cache = Dictionary(uniqueKeysWithValues: Array(toKeep))
+        if cache.count > 500 {
+            cache = cache.filter { now.timeIntervalSince($0.value.date) < cacheLifetime }
+            if cache.count > 1000 {
+                let toKeep = cache.sorted { $0.value.date > $1.value.date }.prefix(500)
+                cache = Dictionary(uniqueKeysWithValues: Array(toKeep))
+            }
+        }
+        if shallowCountCache.count > 500 {
+            shallowCountCache = shallowCountCache.filter { now.timeIntervalSince($0.value.date) < cacheLifetime }
         }
     }
 
     private func requestDirectorySize(for url: URL) {
         guard !inFlight.contains(url) else { return }
         inFlight.insert(url)
+        pendingQueue.append(url)
+        if pendingQueue.count > 64 {
+            let dropped = pendingQueue.removeFirst()
+            inFlight.remove(dropped)
+        }
+        drainPendingScans()
+    }
 
-        Task.detached(priority: .utility) {
-            let total = DirectorySizeScanner.computeSize(at: url)
-            await MainActor.run {
-                self.inFlight.remove(url)
-                if let total {
-                    self.pruneIfNeeded()
-                    self.cache[url] = (total, Date())
+    private func drainPendingScans() {
+        while activeScans < maxConcurrentScans, !pendingQueue.isEmpty {
+            let url = pendingQueue.removeFirst()
+            activeScans += 1
+            Task.detached(priority: .utility) {
+                let shallowCount = (try? FileManager.default.contentsOfDirectory(atPath: url.path(percentEncoded: false)))?.count
+                let total = DirectorySizeScanner.computeSize(at: url)
+                await MainActor.run {
+                    self.activeScans -= 1
+                    self.inFlight.remove(url)
+                    if let shallowCount {
+                        self.shallowCountCache[url] = (shallowCount, Date())
+                    }
+                    if let total {
+                        self.pruneIfNeeded()
+                        self.cache[url] = (total, Date())
+                    }
+                    self.drainPendingScans()
                 }
             }
         }
@@ -71,11 +95,14 @@ final class FileSizeCache {
 
     func invalidate(for url: URL) {
         cache.removeValue(forKey: url)
+        shallowCountCache.removeValue(forKey: url)
     }
 
     func clear() {
         cache.removeAll()
+        shallowCountCache.removeAll()
         inFlight.removeAll()
+        pendingQueue.removeAll()
     }
 }
 
@@ -91,6 +118,7 @@ nonisolated private enum DirectorySizeScanner {
         var itemsCount = 0
 
         for case let fileURL as URL in enumerator {
+            if Task.isCancelled { return nil }
             itemsCount += 1
             // Prevent runaway processing in huge directories like node_modules
             if itemsCount > 2000 { break }

@@ -85,31 +85,103 @@ enum CommandLineTool {
     private static func linkAsAdministrator(to target: String) async -> AdministratorOutcome {
         let command = "/bin/mkdir -p \(shellQuoted(installFolder)) && /bin/ln -sf \(shellQuoted(target)) \(shellQuoted(linkPath))"
         let prompt = "Silica wants to install the “\(name)” command in \(installFolder)."
-        return await Task.detached(priority: .userInitiated) {
-            let process = Process()
-            process.executableURL = URL(filePath: "/usr/bin/osascript")
-            // The command and the prompt go in as arguments, so neither needs
-            // escaping as AppleScript.
-            process.arguments = [
-                "-e", "on run argv",
-                "-e", "do shell script (item 1 of argv) with prompt (item 2 of argv) with administrator privileges",
-                "-e", "end run",
-                command, prompt,
-            ]
-            let errors = Pipe()
-            process.standardOutput = FileHandle.nullDevice
-            process.standardError = errors
-            do {
-                try process.run()
-            } catch {
-                return AdministratorOutcome.failed
+        if Task.isCancelled { return .cancelled }
+
+        let process = Process()
+        process.executableURL = URL(filePath: "/usr/bin/osascript")
+        // The command and the prompt go in as arguments, so neither needs
+        // escaping as AppleScript.
+        process.arguments = [
+            "-e", "on run argv",
+            "-e", "do shell script (item 1 of argv) with prompt (item 2 of argv) with administrator privileges",
+            "-e", "end run",
+            command, prompt,
+        ]
+        let errors = Pipe()
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = errors
+
+        let buffer = LockedDataBuffer()
+        let finishLock = NSLock()
+        var didResume = false
+
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                @Sendable func finish(_ outcome: AdministratorOutcome) {
+                    finishLock.lock()
+                    guard !didResume else {
+                        finishLock.unlock()
+                        return
+                    }
+                    didResume = true
+                    finishLock.unlock()
+
+                    errors.fileHandleForReading.readabilityHandler = nil
+                    try? errors.fileHandleForReading.close()
+                    continuation.resume(returning: outcome)
+                }
+
+                errors.fileHandleForReading.readabilityHandler = { handle in
+                    let chunk = handle.availableData
+                    if !chunk.isEmpty { buffer.append(chunk) }
+                }
+
+                process.terminationHandler = { proc in
+                    errors.fileHandleForReading.readabilityHandler = nil
+                    let fd = errors.fileHandleForReading.fileDescriptor
+                    if fd >= 0 {
+                        let flags = fcntl(fd, F_GETFL)
+                        if flags != -1 { _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK) }
+                        var chunk = [UInt8](repeating: 0, count: 4096)
+                        while true {
+                            let count = Darwin.read(fd, &chunk, chunk.count)
+                            if count > 0 { buffer.append(Data(chunk.prefix(count))) } else { break }
+                        }
+                    }
+
+                    if proc.terminationStatus == 0 {
+                        finish(.linked)
+                        return
+                    }
+                    let message = buffer.utf8String()
+                    // -128 is AppleScript's "User canceled": the prompt was dismissed.
+                    finish(message.contains("-128") || Task.isCancelled ? .cancelled : .failed)
+                }
+
+                do {
+                    try process.run()
+                } catch {
+                    finish(.failed)
+                }
+
+                if Task.isCancelled, process.isRunning {
+                    process.terminate()
+                }
             }
-            let message = String(decoding: errors.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-            process.waitUntilExit()
-            if process.terminationStatus == 0 { return .linked }
-            // -128 is AppleScript's "User canceled": the prompt was dismissed.
-            return message.contains("-128") ? .cancelled : .failed
-        }.value
+        } onCancel: {
+            if process.isRunning {
+                process.terminate()
+            }
+        }
+    }
+
+    private nonisolated final class LockedDataBuffer: @unchecked Sendable {
+        private let lock = NSLock()
+        private var data = Data()
+
+        func append(_ chunk: Data) {
+            lock.lock()
+            if data.count < 64_000 {
+                data.append(chunk.prefix(64_000 - data.count))
+            }
+            lock.unlock()
+        }
+
+        func utf8String() -> String {
+            lock.lock()
+            defer { lock.unlock() }
+            return String(decoding: data, as: UTF8.self)
+        }
     }
 
     /// For when the password prompt itself fails: the same thing, to run by hand.

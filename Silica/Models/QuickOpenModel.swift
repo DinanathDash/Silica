@@ -30,9 +30,13 @@ final class QuickOpenModel {
     private(set) var isIndexing = false
 
     @ObservationIgnored private var items: [QuickOpenItem] = [] {
-        didSet { indexedURLs = Set(items.map(\.url)) }
+        didSet {
+            indexedURLs = Set(items.map(\.url))
+            itemByURL = Dictionary(items.map { ($0.url, $0) }, uniquingKeysWith: { first, _ in first })
+        }
     }
     @ObservationIgnored private var indexedURLs: Set<URL> = []
+    @ObservationIgnored private var itemByURL: [URL: QuickOpenItem] = [:]
     @ObservationIgnored private var indexTask: Task<Void, Never>?
     /// Most recently opened files first.
     @ObservationIgnored private(set) var recentFiles: [URL] = []
@@ -110,7 +114,12 @@ final class QuickOpenModel {
             results = defaultResults()
         } else {
             var matches: [(QuickOpenItem, FuzzyMatch)] = []
-            for item in items + ignoredRecentItems() {
+            for item in items {
+                if let match = FuzzyMatcher.match(query, in: item) {
+                    matches.append((item, match))
+                }
+            }
+            for item in ignoredRecentItems() {
                 if let match = FuzzyMatcher.match(query, in: item) {
                     matches.append((item, match))
                 }
@@ -129,10 +138,10 @@ final class QuickOpenModel {
 
     /// With no query: recently opened files (except the current one), then the rest by path.
     private func defaultResults() -> [QuickOpenResult] {
-        let byURL = Dictionary((items + ignoredRecentItems()).map { ($0.url, $0) }, uniquingKeysWith: { first, _ in first })
+        let ignoredByURL = Dictionary(ignoredRecentItems().map { ($0.url, $0) }, uniquingKeysWith: { first, _ in first })
         let recent = recentFiles
             .filter { $0 != activeFile }
-            .compactMap { byURL[$0] }
+            .compactMap { itemByURL[$0] ?? ignoredByURL[$0] }
         let recentSet = Set(recent.map(\.url))
         let rest = items.lazy.filter { !recentSet.contains($0.url) && $0.url != self.activeFile }
         return (recent.map { QuickOpenResult(item: $0, positions: [], isRecent: true) }

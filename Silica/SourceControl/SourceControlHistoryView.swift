@@ -14,6 +14,8 @@ struct SourceControlHistoryView: View {
     @State private var dismissTask: Task<Void, Never>?
     @State private var expandedCommitID: String?
     @State private var commitFilesCache: [String: [CommitChangedFile]] = [:]
+    @State private var commitFilesOrder: [String] = []
+    @State private var commitFilesTasks: [String: Task<Void, Never>] = [:]
     @State private var loadingCommitHashes: Set<String> = []
     @State private var hoveredFileID: String?
     @State private var isShowingCreateBranchSheet = false
@@ -227,6 +229,11 @@ struct SourceControlHistoryView: View {
         .onDisappear {
             hoverTask?.cancel()
             dismissTask?.cancel()
+            for task in commitFilesTasks.values { task.cancel() }
+            commitFilesTasks.removeAll()
+            loadingCommitHashes.removeAll()
+            commitFilesCache.removeAll()
+            commitFilesOrder.removeAll()
             activePopoverCommitID = nil
             model.pruneExtraCommits()
         }
@@ -406,15 +413,21 @@ struct SourceControlHistoryView: View {
                     expandedCommitID = commit.id
                 }
             }
-            if expandedCommitID == commit.id && commitFilesCache[commit.hash] == nil {
-                loadingCommitHashes.insert(commit.hash)
-                Task {
-                    let files = await model.loadChangedFiles(for: commit.hash)
-                    if commitFilesCache.count > 50 {
-                        commitFilesCache.removeValue(forKey: commitFilesCache.keys.first!)
+            if expandedCommitID == commit.id && commitFilesCache[commit.hash] == nil && commitFilesTasks[commit.hash] == nil {
+                let targetHash = commit.hash
+                loadingCommitHashes.insert(targetHash)
+                commitFilesTasks[targetHash] = Task {
+                    let files = await model.loadChangedFiles(for: targetHash)
+                    commitFilesTasks.removeValue(forKey: targetHash)
+                    loadingCommitHashes.remove(targetHash)
+                    guard !Task.isCancelled else { return }
+                    commitFilesCache[targetHash] = files
+                    commitFilesOrder.removeAll { $0 == targetHash }
+                    commitFilesOrder.append(targetHash)
+                    while commitFilesOrder.count > 30 {
+                        let evicted = commitFilesOrder.removeFirst()
+                        commitFilesCache.removeValue(forKey: evicted)
                     }
-                    commitFilesCache[commit.hash] = files
-                    loadingCommitHashes.remove(commit.hash)
                 }
             }
         }

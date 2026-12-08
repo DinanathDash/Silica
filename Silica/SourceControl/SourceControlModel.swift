@@ -45,7 +45,8 @@ final class SourceControlModel {
             }
         }
     }
-    private var isRefreshing = false
+    @ObservationIgnored private var refreshTask: Task<Void, Never>?
+    @ObservationIgnored private var needsAnotherRefresh = false
     @ObservationIgnored var onActionFinished: ((_ message: String, _ title: String?, _ isFailure: Bool) -> Void)?
     @ObservationIgnored var onFileDiscarded: ((_ relativePath: String) -> Void)?
 
@@ -71,27 +72,40 @@ final class SourceControlModel {
         rootURL.lastPathComponent
     }
 
-    // Cache for loaded unified diffs to make tab switching instant without reload spinner
+    // Bounded LRU cache for loaded unified diffs to make tab switching instant without memory bloat
+    private let maxDiffCacheEntries = 10
     var diffCache: [String: (groups: [GitDiffView.DiffFileGroup], adds: Int, dels: Int)] = [:]
+    @ObservationIgnored private var diffCacheOrder: [String] = []
 
     func setDiffCache(key: String, value: (groups: [GitDiffView.DiffFileGroup], adds: Int, dels: Int)) {
-        if diffCache.count >= 15 {
-            // Keep recent entries; prune older ones to avoid bloat
-            let toRemove = Array(diffCache.keys.prefix(max(1, diffCache.count - 10)))
-            for k in toRemove {
-                diffCache.removeValue(forKey: k)
-            }
-        }
         diffCache[key] = value
+        diffCacheOrder.removeAll { $0 == key }
+        diffCacheOrder.append(key)
+        while diffCacheOrder.count > maxDiffCacheEntries {
+            let evicted = diffCacheOrder.removeFirst()
+            diffCache.removeValue(forKey: evicted)
+        }
     }
 
     func invalidateDiffCache(for relativePath: String? = nil) {
         if let relativePath {
-            diffCache.removeValue(forKey: "working_\(relativePath)")
+            let key = "working_\(relativePath)"
+            diffCache.removeValue(forKey: key)
+            diffCacheOrder.removeAll { $0 == key }
         } else {
-            // Keep immutable commit and branch comparisons; only invalidate working tree diffs
             diffCache = diffCache.filter { !$0.key.hasPrefix("working_") }
+            diffCacheOrder.removeAll { $0.hasPrefix("working_") }
         }
+    }
+
+    func clearCaches() {
+        refreshTask?.cancel()
+        refreshTask = nil
+        needsAnotherRefresh = false
+        autoPruneTask?.cancel()
+        autoPruneTask = nil
+        diffCache.removeAll()
+        diffCacheOrder.removeAll()
     }
 
     static func parseNumstatPath(_ rawPath: String) -> (newPath: String, oldPath: String?) {
@@ -121,15 +135,31 @@ final class SourceControlModel {
     // MARK: - Refresh Lifecycle
 
     func refresh() async {
-        guard !isRefreshing else { return }
-        isRefreshing = true
-        defer { isRefreshing = false }
+        if let existing = refreshTask {
+            needsAnotherRefresh = true
+            await existing.value
+            return
+        }
 
-        isLoading = true
-        defer { isLoading = false }
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.isLoading = true
+            defer {
+                self.isLoading = false
+                self.refreshTask = nil
+            }
+            repeat {
+                self.needsAnotherRefresh = false
+                await self.performRefresh()
+            } while self.needsAnotherRefresh && !Task.isCancelled
+        }
+        refreshTask = task
+        await task.value
+    }
 
-        // Check if root or parent is a git repository
+    private func performRefresh() async {
         let revParse = await runner.run(arguments: ["rev-parse", "--is-inside-work-tree"], in: rootURL)
+        guard !Task.isCancelled else { return }
         guard revParse.isSuccess && revParse.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == "true" else {
             isGitRepository = false
             stagedFiles = []
@@ -147,17 +177,68 @@ final class SourceControlModel {
         }
         isGitRepository = true
 
-        await loadStatus()
-        await loadBranches()
-        await loadCommits()
-        await loadStashCount()
+        // Resolve current branch first so historyBranch can target it immediately, while other reads run in parallel.
+        async let remoteTask = runner.run(arguments: ["config", "--get", "remote.origin.url"], in: rootURL)
+        async let statusTask = runner.run(arguments: ["status", "--porcelain=v1", "-uall"], in: rootURL)
+        async let numstatTask = runner.run(arguments: ["diff", "--numstat"], in: rootURL)
+        async let cachedNumstatTask = runner.run(arguments: ["diff", "--cached", "--numstat"], in: rootURL)
+        async let branchesTask = runner.run(arguments: ["branch", "-a", "--format=%(HEAD) %(refname) %(refname:short)"], in: rootURL)
+        async let stashTask = runner.run(arguments: ["stash", "list"], in: rootURL)
+
+        let branchResult = await runner.run(arguments: ["branch", "--show-current"], in: rootURL)
+        guard !Task.isCancelled else { return }
+        applyBranchResult(branchResult)
+
+        async let commitsLoad: Void = loadCommits()
+
+        let remoteResult = await remoteTask
+        let statusResult = await statusTask
+        let numstatResult = await numstatTask
+        let cachedNumstatResult = await cachedNumstatTask
+        let branchesResult = await branchesTask
+        let stashResult = await stashTask
+        await commitsLoad
+
+        guard !Task.isCancelled else { return }
+        applyRemoteResult(remoteResult)
+        if statusResult.isSuccess {
+            await applyStatusResults(
+                statusResult: statusResult,
+                numstatResult: numstatResult,
+                cachedNumstatResult: cachedNumstatResult
+            )
+        }
+        applyBranchesResult(branchesResult)
+        applyStashResult(stashResult)
     }
 
     // MARK: - Status & Diff Stats
 
     private func loadStatus() async {
+        async let branchTask = runner.run(arguments: ["branch", "--show-current"], in: rootURL)
+        async let remoteTask = runner.run(arguments: ["config", "--get", "remote.origin.url"], in: rootURL)
+        async let statusTask = runner.run(arguments: ["status", "--porcelain=v1", "-uall"], in: rootURL)
+        async let numstatTask = runner.run(arguments: ["diff", "--numstat"], in: rootURL)
+        async let cachedNumstatTask = runner.run(arguments: ["diff", "--cached", "--numstat"], in: rootURL)
+
+        let (branchResult, remoteResult, statusResult, numstatResult, cachedNumstatResult) = await (
+            branchTask, remoteTask, statusTask, numstatTask, cachedNumstatTask
+        )
+        guard !Task.isCancelled else { return }
+
+        applyBranchResult(branchResult)
+        applyRemoteResult(remoteResult)
+        if statusResult.isSuccess {
+            await applyStatusResults(
+                statusResult: statusResult,
+                numstatResult: numstatResult,
+                cachedNumstatResult: cachedNumstatResult
+            )
+        }
+    }
+
+    private func applyBranchResult(_ branchResult: GitRunner.Result) {
         let previousBranch = self.branchName
-        let branchResult = await runner.run(arguments: ["branch", "--show-current"], in: rootURL)
         let rawBranch = branchResult.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
         if !rawBranch.isEmpty {
             self.branchName = rawBranch
@@ -169,8 +250,9 @@ final class SourceControlModel {
             self.historyBranch = current
             self.currentCommitLimit = self.initialCommitLimit
         }
+    }
 
-        let remoteResult = await runner.run(arguments: ["config", "--get", "remote.origin.url"], in: rootURL)
+    private func applyRemoteResult(_ remoteResult: GitRunner.Result) {
         let rawRemote = remoteResult.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
         self.remoteOriginURL = rawRemote.isEmpty ? nil : rawRemote
         let remoteStr = rawRemote.lowercased()
@@ -181,14 +263,13 @@ final class SourceControlModel {
         } else {
             self.remoteHostType = .unknown
         }
+    }
 
-        let statusResult = await runner.run(arguments: ["status", "--porcelain=v1", "-uall"], in: rootURL)
-        guard statusResult.isSuccess else { return }
-
-        // Fetch numstat for additions/deletions
-        let numstatResult = await runner.run(arguments: ["diff", "--numstat"], in: rootURL)
-        let cachedNumstatResult = await runner.run(arguments: ["diff", "--cached", "--numstat"], in: rootURL)
-
+    private func applyStatusResults(
+        statusResult: GitRunner.Result,
+        numstatResult: GitRunner.Result,
+        cachedNumstatResult: GitRunner.Result
+    ) async {
         var unstagedStats: [String: (add: Int, del: Int)] = [:]
         for line in numstatResult.stdout.split(separator: "\n") {
             let parts = line.split(separator: "\t", maxSplits: 2)
@@ -211,6 +292,7 @@ final class SourceControlModel {
 
         var newStaged: [GitFileItem] = []
         var newUnstaged: [GitFileItem] = []
+        var lineCountTargets: [URL] = []
 
         let lines = statusResult.stdout.split(separator: "\n", omittingEmptySubsequences: true)
         for line in lines {
@@ -232,12 +314,11 @@ final class SourceControlModel {
                 return (clean, nil)
             }()
 
-            // Staged entry if index code is not blank or untracked
             if indexCode != " " && indexCode != "?" && indexCode != "!" {
                 let status = mapStatus(code: indexCode)
-                var stat = stagedStats[path] ?? (0, 0)
-                if status == .added && stat == (0, 0) {
-                    stat = (countFileLines(at: rootURL.appending(path: path)), 0)
+                let stat = stagedStats[path] ?? (0, 0)
+                if status == .added && stat == (0, 0) && lineCountTargets.count < 50 {
+                    lineCountTargets.append(rootURL.appending(path: path))
                 }
                 newStaged.append(GitFileItem(
                     relativePath: path,
@@ -249,12 +330,11 @@ final class SourceControlModel {
                 ))
             }
 
-            // Unstaged entry if working tree code is modified or untracked
             if workTreeCode != " " {
                 let status = mapStatus(code: workTreeCode)
-                var stat = unstagedStats[path] ?? (0, 0)
-                if (status == .untracked || status == .added) && stat == (0, 0) {
-                    stat = (countFileLines(at: rootURL.appending(path: path)), 0)
+                let stat = unstagedStats[path] ?? (0, 0)
+                if (status == .untracked || status == .added) && stat == (0, 0) && lineCountTargets.count < 50 {
+                    lineCountTargets.append(rootURL.appending(path: path))
                 }
                 newUnstaged.append(GitFileItem(
                     relativePath: path,
@@ -264,6 +344,26 @@ final class SourceControlModel {
                     additions: stat.add,
                     deletions: stat.del
                 ))
+            }
+        }
+
+        if !lineCountTargets.isEmpty {
+            let lineCounts = await Task.detached(priority: .utility) {
+                Self.countFileLinesBatch(for: lineCountTargets)
+            }.value
+            guard !Task.isCancelled else { return }
+
+            for idx in newStaged.indices where newStaged[idx].status == .added && newStaged[idx].additions == 0 {
+                let fileURL = rootURL.appending(path: newStaged[idx].relativePath)
+                if let count = lineCounts[fileURL], count > 0 {
+                    newStaged[idx].additions = count
+                }
+            }
+            for idx in newUnstaged.indices where (newUnstaged[idx].status == .untracked || newUnstaged[idx].status == .added) && newUnstaged[idx].additions == 0 {
+                let fileURL = rootURL.appending(path: newUnstaged[idx].relativePath)
+                if let count = lineCounts[fileURL], count > 0 {
+                    newUnstaged[idx].additions = count
+                }
             }
         }
 
@@ -309,27 +409,42 @@ final class SourceControlModel {
         return highest
     }
 
-    private func countFileLines(at url: URL) -> Int {
-        let path = url.path(percentEncoded: false)
-        var isDir: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: path, isDirectory: &isDir), !isDir.boolValue else {
-            return 0
+    nonisolated private static func countFileLinesBatch(for urls: [URL]) -> [URL: Int] {
+        var counts: [URL: Int] = [:]
+        for url in urls {
+            if Task.isCancelled { break }
+            let path = url.path(percentEncoded: false)
+            var isDir: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: path, isDirectory: &isDir), !isDir.boolValue else {
+                continue
+            }
+            guard let values = try? url.resourceValues(forKeys: [.fileSizeKey]),
+                  let size = values.fileSize, size > 0 && size <= 512_000,
+                  let handle = try? FileHandle(forReadingFrom: url) else {
+                continue
+            }
+            defer { try? handle.close() }
+
+            var count = 0
+            var lastByte: UInt8 = 0
+            var readAny = false
+            while true {
+                let chunk = handle.readData(ofLength: 65_536)
+                if chunk.isEmpty { break }
+                readAny = true
+                for byte in chunk where byte == 0x0A {
+                    count += 1
+                }
+                if let tail = chunk.last {
+                    lastByte = tail
+                }
+            }
+            if readAny && lastByte != 0x0A {
+                count += 1
+            }
+            counts[url] = count
         }
-        guard let values = try? url.resourceValues(forKeys: [.fileSizeKey]),
-              let size = values.fileSize, size > 0 && size <= 512_000 else {
-            return 0
-        }
-        guard let data = try? Data(contentsOf: url) else {
-            return 0
-        }
-        var count = 0
-        for byte in data where byte == 0x0A {
-            count += 1
-        }
-        if data.last != 0x0A {
-            count += 1
-        }
-        return count
+        return counts
     }
 
     private func mapStatus(code: Character) -> GitFileItem.Status {
@@ -349,8 +464,10 @@ final class SourceControlModel {
     // MARK: - Commit Files & Diff
 
     func loadChangedFiles(for commitHash: String) async -> [CommitChangedFile] {
-        let numstatResult = await runner.run(arguments: ["show", "--numstat", "--format=", commitHash], in: rootURL)
-        let nameStatusResult = await runner.run(arguments: ["show", "--name-status", "--format=", commitHash], in: rootURL)
+        async let numstatTask = runner.run(arguments: ["show", "--numstat", "--format=", commitHash], in: rootURL)
+        async let nameStatusTask = runner.run(arguments: ["show", "--name-status", "--format=", commitHash], in: rootURL)
+        let (numstatResult, nameStatusResult) = await (numstatTask, nameStatusTask)
+        guard !Task.isCancelled else { return [] }
 
         var statusMap: [String: (status: GitFileItem.Status, oldPath: String?)] = [:]
         for line in nameStatusResult.stdout.split(separator: "\n") {
@@ -361,7 +478,6 @@ final class SourceControlModel {
             let statusCode = parts[0].first ?? "M"
             let status = mapStatus(code: statusCode)
             if parts.count >= 3 {
-                // Rename or copy: parts[1] is old, parts[2] is new
                 let oldPath = String(parts[1]).trimmingCharacters(in: CharacterSet(charactersIn: "\" \t"))
                 let newPath = String(parts[2]).trimmingCharacters(in: CharacterSet(charactersIn: "\" \t"))
                 statusMap[newPath] = (status, oldPath)
@@ -471,6 +587,10 @@ final class SourceControlModel {
 
     private func loadBranches() async {
         let result = await runner.run(arguments: ["branch", "-a", "--format=%(HEAD) %(refname) %(refname:short)"], in: rootURL)
+        applyBranchesResult(result)
+    }
+
+    private func applyBranchesResult(_ result: GitRunner.Result) {
         guard result.isSuccess else { return }
 
         var list: [GitBranchItem] = []
@@ -545,8 +665,12 @@ final class SourceControlModel {
         } else {
             args.insert(contentsOf: ["--branches", "--tags", "--remotes", "HEAD"], at: 1)
         }
-        let result = await runner.run(arguments: args, in: rootURL)
-        guard result.isSuccess else { return }
+        async let logTask = runner.run(arguments: args, in: rootURL)
+        async let unpushedTask = runner.run(arguments: ["log", "--branches", "--not", "--remotes", "--format=%H"], in: rootURL)
+        async let headTask = runner.run(arguments: ["rev-parse", "HEAD"], in: rootURL)
+
+        let (result, unpushedRes, headRes) = await (logTask, unpushedTask, headTask)
+        guard !Task.isCancelled, result.isSuccess else { return }
 
         var rawList: [RawCommitData] = []
         let records = result.stdout.split(separator: "\u{1e}", omittingEmptySubsequences: true)
@@ -592,9 +716,7 @@ final class SourceControlModel {
             ))
         }
 
-        // Determine unpushed commits (commits ahead of remote upstream or all remotes)
         var unpushedHashes: Set<String> = []
-        let unpushedRes = await runner.run(arguments: ["log", "--branches", "--not", "--remotes", "--format=%H"], in: rootURL)
         if unpushedRes.isSuccess {
             for line in unpushedRes.stdout.split(separator: "\n") {
                 let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -603,7 +725,6 @@ final class SourceControlModel {
         }
 
         var headHash: String?
-        let headRes = await runner.run(arguments: ["rev-parse", "HEAD"], in: rootURL)
         if headRes.isSuccess {
             headHash = headRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
         }
@@ -1122,6 +1243,10 @@ final class SourceControlModel {
 
     private func loadStashCount() async {
         let result = await runner.run(arguments: ["stash", "list"], in: rootURL)
+        applyStashResult(result)
+    }
+
+    private func applyStashResult(_ result: GitRunner.Result) {
         guard result.isSuccess else {
             stashCount = 0
             return

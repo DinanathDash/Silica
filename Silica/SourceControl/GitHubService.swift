@@ -154,6 +154,15 @@ enum GitHubError: LocalizedError, Equatable {
 }
 
 enum GitHubAPI {
+    private static let session: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 15
+        config.timeoutIntervalForResource = 30
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        return URLSession(configuration: config)
+    }()
+
     static func user(token: String) async throws -> (login: String, name: String?, avatarURL: URL?) {
         let response: UserResponse = try await request(URL(string: "https://api.github.com/user")!, token: token)
         return (response.login, response.name, response.avatar_url)
@@ -162,6 +171,7 @@ enum GitHubAPI {
     static func repositories(token: String) async throws -> [GitHubRepository] {
         var repositories: [GitHubRepository] = []
         for page in 1...10 {
+            try Task.checkCancellation()
             let url = URL(string: "https://api.github.com/user/repos?per_page=100&sort=pushed&affiliation=owner,collaborator,organization_member&page=\(page)")!
             let batch: [GitHubRepository] = try await request(url, token: token)
             repositories.append(contentsOf: batch)
@@ -181,13 +191,15 @@ enum GitHubAPI {
     }
 
     private static func request<Value: Decodable>(_ url: URL, token: String) async throws -> Value {
+        try Task.checkCancellation()
         var request = URLRequest(url: url)
+        request.timeoutInterval = 15
         request.setValue("Silica", forHTTPHeaderField: "User-Agent")
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         request.setValue("2022-11-28", forHTTPHeaderField: "X-GitHub-Api-Version")
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
 
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await session.data(for: request)
         guard let response = response as? HTTPURLResponse else { throw GitHubError.invalidResponse }
         switch response.statusCode {
         case 200..<300: break
@@ -313,6 +325,7 @@ final class GitHubProfileCache {
     var isConnected: Bool { user != nil }
 
     @ObservationIgnored private var cachedToken: String?
+    @ObservationIgnored private var repositoriesTask: Task<Void, Never>?
 
     init() {
         self.user = UserDefaults.standard.string(forKey: "cachedGitHubUser")
@@ -410,6 +423,9 @@ final class GitHubProfileCache {
     }
 
     func disconnect() {
+        repositoriesTask?.cancel()
+        repositoriesTask = nil
+        isLoadingRepositories = false
         if tokenSource == .token {
             GitHubCredentials.remove()
         } else if tokenSource == .githubCLI {
@@ -431,46 +447,70 @@ final class GitHubProfileCache {
     }
 
     func loadRepositories(force: Bool = false) async {
-        guard !isLoadingRepositories else { return }
+        if let existing = repositoriesTask {
+            if !force {
+                await existing.value
+                return
+            }
+            existing.cancel()
+            repositoriesTask = nil
+        }
         guard force || repositories.isEmpty else { return }
 
-        isLoadingRepositories = true
-        repositoriesError = nil
-        defer { isLoadingRepositories = false }
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.isLoadingRepositories = true
+            self.repositoriesError = nil
+            defer {
+                self.isLoadingRepositories = false
+                self.repositoriesTask = nil
+            }
 
-        if cachedToken == nil {
-            await checkStatus(force: false)
-        }
+            if self.cachedToken == nil {
+                await self.checkStatus(force: false)
+            }
+            guard !Task.isCancelled, self.isConnected else { return }
 
-        if let token = await resolveActiveToken() {
-            do {
-                repositories = try await GitHubAPI.repositories(token: token)
-                return
-            } catch GitHubError.unauthorized {
-                if tokenSource == .token {
-                    GitHubCredentials.remove()
-                    clearUser()
-                    connectionError = "Your GitHub token expired. Connect again."
-                }
-                repositoriesError = GitHubError.unauthorized.localizedDescription
-                return
-            } catch {
-                // Fall through to gh api fallback if using CLI
-                if tokenSource != .githubCLI {
-                    repositoriesError = error.localizedDescription
+            if let token = await self.resolveActiveToken() {
+                guard !Task.isCancelled, self.isConnected else { return }
+                do {
+                    let loaded = try await GitHubAPI.repositories(token: token)
+                    guard !Task.isCancelled, self.isConnected else { return }
+                    self.repositories = loaded
                     return
+                } catch is CancellationError {
+                    return
+                } catch GitHubError.unauthorized {
+                    if self.tokenSource == .token {
+                        GitHubCredentials.remove()
+                        self.clearUser()
+                        self.connectionError = "Your GitHub token expired. Connect again."
+                    }
+                    self.repositoriesError = GitHubError.unauthorized.localizedDescription
+                    return
+                } catch {
+                    if self.tokenSource != .githubCLI {
+                        self.repositoriesError = error.localizedDescription
+                        return
+                    }
+                }
+            }
+
+            guard !Task.isCancelled, self.tokenSource == .githubCLI || self.user != nil else { return }
+            do {
+                let loaded = try await self.fetchRepositoriesViaGHCLI()
+                guard !Task.isCancelled, self.isConnected else { return }
+                self.repositories = loaded
+            } catch is CancellationError {
+                return
+            } catch {
+                if !Task.isCancelled, self.isConnected {
+                    self.repositoriesError = error.localizedDescription
                 }
             }
         }
-
-        // Fallback via `gh api` when token retrieval or direct request isn't available
-        if tokenSource == .githubCLI || user != nil {
-            do {
-                repositories = try await fetchRepositoriesViaGHCLI()
-            } catch {
-                repositoriesError = error.localizedDescription
-            }
-        }
+        repositoriesTask = task
+        await task.value
     }
 
     func clone(_ target: GitHubCloneTarget) async throws -> URL {
@@ -588,8 +628,10 @@ final class GitHubProfileCache {
         decoder.dateDecodingStrategy = .iso8601
         var all: [GitHubRepository] = []
         for page in 1...10 {
+            try Task.checkCancellation()
             let endpoint = "user/repos?per_page=100&sort=pushed&affiliation=owner,collaborator,organization_member&page=\(page)"
             let res = await GitRunner.shared.runGH(arguments: ["api", endpoint], in: home)
+            try Task.checkCancellation()
             guard res.isSuccess else {
                 let message = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
                 throw GitHubError.cloneFailed(message.isEmpty ? "Could not load GitHub repositories." : message)

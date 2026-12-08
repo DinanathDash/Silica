@@ -17,12 +17,18 @@ enum GitHubCloneDirectoryPicker {
     }
 }
 
-/// DroppyCode-style GitHub repository picker and URL clone sheet.
-struct GitHubCloneSheet: View {
-    let onCloned: @MainActor (URL) -> Void
+/// Inline GitHub repository picker and URL clone view used in Welcome/Empty windows and Settings.
+struct GitHubCloneView: View {
+    enum Style {
+        case rightPane
+        case settingsInline
+    }
 
-    @Environment(\.dismiss) private var dismiss
-    private var gitHub = GitHubProfileCache.shared
+    let style: Style
+    let onDismiss: () -> Void
+    let onCloned: @MainActor (GitHubCloneTarget, URL) -> Void
+
+    private var gitHub: GitHubProfileCache { .shared }
 
     @State private var search = ""
     @State private var selectedTarget: GitHubCloneTarget?
@@ -51,21 +57,24 @@ struct GitHubCloneSheet: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            header
-            searchField
+        VStack(alignment: .leading, spacing: style == .rightPane ? 12 : 10) {
+            if style == .rightPane {
+                header
+            }
+            searchBarRow
             repositoryArea
             footer
         }
         .font(.callout)
-        .padding(18)
-        .frame(width: 480)
+        .padding(.horizontal, style == .rightPane ? 10 : 16)
+        .padding(.vertical, style == .rightPane ? 6 : 12)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .onAppear {
             searchFocused = true
         }
         .onExitCommand {
             if gitHub.cloningTarget == nil {
-                dismiss()
+                onDismiss()
             }
         }
         .task {
@@ -94,77 +103,89 @@ struct GitHubCloneSheet: View {
     // MARK: - Subviews
 
     private var header: some View {
-        HStack(alignment: .top, spacing: 10) {
-            SourceControlIcon(type: .github, size: 18)
+        HStack(alignment: .center, spacing: 10) {
+            SourceControlIcon(type: .github, size: 17)
                 .foregroundStyle(Chrome.primaryText)
-                .padding(.top, 2)
 
-            VStack(alignment: .leading, spacing: 3) {
+            VStack(alignment: .leading, spacing: 2) {
                 Text("Clone from GitHub")
-                    .font(.system(size: 14, weight: .semibold))
+                    .font(.headline)
                     .foregroundStyle(Chrome.primaryText)
-                Text("Pick a repository or paste a URL. It clones into your folder and opens in Silica.")
-                    .font(.subheadline)
+                Text("Pick a repository or paste a URL to open in Silica.")
+                    .font(.caption)
                     .foregroundStyle(Chrome.secondaryText)
             }
 
             Spacer(minLength: 0)
 
             if gitHub.isConnected {
-                Button {
-                    Task { await gitHub.loadRepositories(force: true) }
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(Chrome.secondaryText)
-                }
-                .buttonStyle(.plain)
-                .disabled(gitHub.isLoadingRepositories)
-                .liquidGlassTooltip("Refresh repositories")
+                refreshButton
             }
 
-            Button {
-                dismiss()
-            } label: {
+            Button(action: onDismiss) {
                 Image(systemName: "xmark")
-                    .font(.system(size: 12, weight: .medium))
+                    .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(Chrome.secondaryText)
+                    .frame(width: 24, height: 24)
+                    .background(Chrome.overlay(0.06), in: Circle())
             }
             .buttonStyle(.plain)
             .disabled(gitHub.cloningTarget != nil)
+            .liquidGlassTooltip("Back to Recent Projects")
         }
     }
 
-    private var searchField: some View {
-        HStack(spacing: 6) {
-            Image(systemName: "magnifyingglass")
-                .font(.system(size: 12, weight: .medium))
+    private var refreshButton: some View {
+        Button {
+            Task { await gitHub.loadRepositories(force: true) }
+        } label: {
+            Image(systemName: "arrow.clockwise")
+                .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(Chrome.secondaryText)
+                .frame(width: 24, height: 24)
+                .background(Chrome.overlay(0.06), in: Circle())
+        }
+        .buttonStyle(.plain)
+        .disabled(gitHub.isLoadingRepositories)
+        .liquidGlassTooltip("Refresh repositories")
+    }
 
-            TextField("Search your repositories or paste a URL", text: $search)
-                .textFieldStyle(.plain)
-                .focused($searchFocused)
+    private var searchBarRow: some View {
+        HStack(spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(Chrome.secondaryText)
 
-            if !search.isEmpty {
-                Button {
-                    search = ""
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .foregroundStyle(Chrome.secondaryText)
+                TextField("Search your repositories or paste a URL", text: $search)
+                    .textFieldStyle(.plain)
+                    .focused($searchFocused)
+
+                if !search.isEmpty {
+                    Button {
+                        search = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(Chrome.secondaryText)
+                    }
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(Chrome.overlay(0.06), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+            if style == .settingsInline && gitHub.isConnected {
+                refreshButton
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .background(Chrome.overlay(0.06), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
     }
 
     private var repositoryArea: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 6) {
             if gitHub.isConnected {
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 4) {
+                    LazyVStack(alignment: .leading, spacing: 3) {
                         if let pastedTarget {
                             repositoryRow(
                                 target: pastedTarget,
@@ -196,7 +217,8 @@ struct GitHubCloneSheet: View {
                         }
                     }
                 }
-                .frame(maxHeight: .infinity)
+                .softVerticalScrollEdges()
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 disconnectedSection
                 if let pastedTarget {
@@ -212,10 +234,10 @@ struct GitHubCloneSheet: View {
                 Text(verbatim: cloneError)
                     .font(.caption)
                     .foregroundStyle(.red)
-                    .lineLimit(3)
+                    .lineLimit(2)
             }
         }
-        .frame(height: 320, alignment: .topLeading)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 
     private var disconnectedSection: some View {
@@ -254,6 +276,7 @@ struct GitHubCloneSheet: View {
                     }
                     .glassButtonStyle()
                 }
+                .controlSize(style == .settingsInline ? .small : .regular)
 
                 if !gitHub.cliIsSignedIn {
                     Text("Or run `gh auth login` in Terminal to list your repositories.")
@@ -279,6 +302,7 @@ struct GitHubCloneSheet: View {
                             }
                         }
                         .glassButtonStyle()
+                        .controlSize(style == .settingsInline ? .small : .regular)
                         .disabled(tokenInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
 
@@ -321,14 +345,14 @@ struct GitHubCloneSheet: View {
                     .foregroundStyle(Chrome.secondaryText)
             }
 
-            VStack(alignment: .leading, spacing: 3) {
+            VStack(alignment: .leading, spacing: 2) {
                 Text(verbatim: title)
                     .foregroundStyle(Chrome.primaryText)
                     .lineLimit(1)
 
                 if let description = repository?.description, !description.isEmpty {
                     Text(verbatim: description)
-                        .font(.subheadline)
+                        .font(.caption)
                         .foregroundStyle(Chrome.secondaryText)
                         .lineLimit(1)
                 }
@@ -342,7 +366,8 @@ struct GitHubCloneSheet: View {
                     .foregroundStyle(Chrome.secondaryText)
             }
         }
-        .padding(8)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
             isSelected ? Chrome.accent.opacity(0.14) : Color.clear,
@@ -362,23 +387,35 @@ struct GitHubCloneSheet: View {
 
     private var footer: some View {
         HStack(spacing: 8) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Clone into")
-                    .font(.subheadline)
-                    .foregroundStyle(Chrome.primaryText)
-                Text(verbatim: (gitHub.cloneDirectoryPath as NSString).abbreviatingWithTildeInPath)
-                    .font(.caption)
-                    .foregroundStyle(Chrome.secondaryText)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-            }
+            if style == .rightPane {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Clone into")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(Chrome.primaryText)
+                    Text(verbatim: (gitHub.cloneDirectoryPath as NSString).abbreviatingWithTildeInPath)
+                        .font(.caption)
+                        .foregroundStyle(Chrome.secondaryText)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
 
-            Button("Change…") {
-                GitHubCloneDirectoryPicker.choose()
+                Button("Change…") {
+                    GitHubCloneDirectoryPicker.choose()
+                }
+                .glassButtonStyle()
+                .controlSize(.small)
             }
-            .glassButtonStyle()
 
             Spacer(minLength: 0)
+
+            if style == .settingsInline {
+                Button("Cancel") {
+                    onDismiss()
+                }
+                .glassButtonStyle()
+                .controlSize(.small)
+                .disabled(gitHub.cloningTarget != nil)
+            }
 
             Button {
                 if let selectedTarget {
@@ -393,6 +430,7 @@ struct GitHubCloneSheet: View {
                 }
             }
             .glassButtonStyle(prominent: true)
+            .controlSize(style == .settingsInline ? .small : .regular)
             .keyboardShortcut(.defaultAction)
             .disabled(selectedTarget == nil || gitHub.cloningTarget != nil)
         }
@@ -404,8 +442,7 @@ struct GitHubCloneSheet: View {
         Task {
             do {
                 let clonedURL = try await gitHub.clone(target)
-                dismiss()
-                onCloned(clonedURL)
+                onCloned(target, clonedURL)
             } catch {
                 cloneError = error.localizedDescription
             }

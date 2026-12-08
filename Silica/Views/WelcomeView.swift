@@ -36,7 +36,7 @@ struct WelcomeContentView: View {
     var centeredInContainer: Bool = false
 
     @State private var isDropTargeted = false
-    @State private var isShowingCloneSheet = false
+    @State private var isShowingClone = false
 
     private var store: RecentProjectsStore { .shared }
 
@@ -47,7 +47,7 @@ struct WelcomeContentView: View {
                     HStack(spacing: 0) {
                         hero
                             .frame(width: geo.size.width < 660 ? 250 : 330)
-                        recents
+                        rightColumn
                             .padding(.vertical, 18)
                             .padding(.trailing, 18)
                     }
@@ -58,7 +58,7 @@ struct WelcomeContentView: View {
                 HStack(spacing: 0) {
                     hero
                         .frame(width: 330)
-                    recents
+                    rightColumn
                         .padding(.vertical, 18)
                         .padding(.trailing, 18)
                 }
@@ -73,11 +73,6 @@ struct WelcomeContentView: View {
             }
         }
         .onDrop(of: [.fileURL], isTargeted: $isDropTargeted, perform: handleDrop)
-        .sheet(isPresented: $isShowingCloneSheet) {
-            GitHubCloneSheet { clonedURL in
-                onOpenClonedURL(clonedURL)
-            }
-        }
     }
 
     // MARK: Hero
@@ -112,7 +107,9 @@ struct WelcomeContentView: View {
                 .keyboardShortcut("o")
 
                 Button {
-                    isShowingCloneSheet = true
+                    withAnimation(Chrome.cloneMorph) {
+                        isShowingClone.toggle()
+                    }
                 } label: {
                     HStack(spacing: 6) {
                         SourceControlIcon(type: .github, size: 14)
@@ -145,6 +142,42 @@ struct WelcomeContentView: View {
             Spacer(minLength: 20)
         }
         .padding(.horizontal, 32)
+    }
+
+    // MARK: Right Column (Recents / Clone)
+
+    private var rightColumn: some View {
+        ZStack {
+            recents
+                .opacity(isShowingClone ? 0 : 1)
+                .offset(x: isShowingClone ? -18 : 0)
+                .allowsHitTesting(!isShowingClone)
+                .accessibilityHidden(isShowingClone)
+
+            if isShowingClone {
+                GitHubCloneView(
+                    style: .rightPane,
+                    onDismiss: {
+                        withAnimation(Chrome.cloneMorph) {
+                            isShowingClone = false
+                        }
+                    },
+                    onCloned: { _, clonedURL in
+                        withAnimation(Chrome.cloneMorph) {
+                            isShowingClone = false
+                        }
+                        onOpenClonedURL(clonedURL)
+                    }
+                )
+                .transition(.asymmetric(
+                    insertion: .move(edge: .trailing).combined(with: .opacity),
+                    removal: .move(edge: .trailing).combined(with: .opacity)
+                ))
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .clipped()
+        .animation(Chrome.cloneMorph, value: isShowingClone)
     }
 
     // MARK: Recents

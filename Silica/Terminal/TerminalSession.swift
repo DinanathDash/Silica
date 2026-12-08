@@ -117,6 +117,10 @@ final class TerminalSession {
     func close() {
         guard terminal != nil else { return }
         renderHoldTimeout?.cancel()
+        renderHoldTimeout = nil
+        isCommandActive = false
+        commandStartTime = nil
+        pendingCommandText = ""
         process?.terminate()
         process = nil
         // The view's own libghostty objects refer to the terminal.
@@ -174,12 +178,21 @@ final class TerminalSession {
         }
         view.terminalDidChange()
 
-        // Check if a running command finished
+        // Check if a running command finished without decoding huge output floods into Strings.
         if isCommandActive, let started = commandStartTime {
+            if wasCancelled {
+                wasCancelled = false
+                isCommandActive = false
+                commandStartTime = nil
+                return
+            }
+
             let duration = Date().timeIntervalSince(started)
-            if let str = String(data: data, encoding: .utf8) {
-                // If command was terminated midway by Ctrl+C / SIGINT
-                if wasCancelled || str.contains("^C") || str.contains("\u{1b}]133;D;130") {
+            let tailSlice = data.suffix(4096)
+            let mayHaveMarker = duration >= 1.5 || tailSlice.contains(0x5E) || tailSlice.contains(0x1B)
+            if mayHaveMarker {
+                let str = String(decoding: tailSlice, as: UTF8.self)
+                if str.contains("^C") || str.contains("\u{1b}]133;D;130") {
                     wasCancelled = false
                     isCommandActive = false
                     commandStartTime = nil
@@ -192,7 +205,7 @@ final class TerminalSession {
                     let isPrompt = isOSC133D ||
                         str.contains("% ") || str.contains("$ ") || str.contains("# ") ||
                         str.contains("> ") || str.contains("❯") || str.contains("➜") ||
-                        str.contains("%") && (str.contains("\u{1b}[") || str.hasSuffix("%"))
+                        (str.contains("%") && (str.contains("\u{1b}[") || str.hasSuffix("%")))
                     if isPrompt {
                         isCommandActive = false
                         commandStartTime = nil

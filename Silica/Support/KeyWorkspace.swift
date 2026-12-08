@@ -307,7 +307,7 @@ struct KeyWindowTracker: NSViewRepresentable {
 /// Controller for an open empty workspace window (⇧⌘N) before a folder is opened.
 @Observable
 final class EmptyWindowController {
-    var isSidebarVisible = true
+    var isSidebarVisible = false
     var isFullScreen = false
     var isSettingsVisible = false
     @ObservationIgnored weak var window: NSWindow?

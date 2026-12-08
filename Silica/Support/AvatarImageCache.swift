@@ -1,5 +1,6 @@
 import AppKit
 import CryptoKit
+import ImageIO
 import SwiftUI
 
 /// App-wide avatar caching and compression service.
@@ -13,6 +14,17 @@ final class AvatarImageCache {
     nonisolated private let diskCacheURL: URL
     private let maxDiskBytes: Int64 = 20 * 1024 * 1024 // 20 MB maximum disk cache
     private let maxPixelDimension: CGFloat = 96
+    nonisolated private let pruneLock = NSLock()
+    nonisolated(unsafe) private var lastPruneTime: CFAbsoluteTime = 0
+
+    nonisolated private static let session: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 4
+        config.timeoutIntervalForResource = 8
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        return URLSession(configuration: config)
+    }()
 
     private init() {
         memoryCache.countLimit = 250
@@ -50,23 +62,16 @@ final class AvatarImageCache {
 
             var request = URLRequest(url: url)
             request.timeoutInterval = 4
-            guard let (data, response) = try? await URLSession.shared.data(for: request),
+            guard let (data, response) = try? await Self.session.data(for: request),
                   let http = response as? HTTPURLResponse,
                   http.statusCode == 200,
-                  let rawImage = NSImage(data: data) else {
+                  let processed = self.downscaleAndEncode(data: data) else {
                 return nil
             }
 
-            // Downscale to max 96x96 px and compress to JPEG
-            guard let compressedData = self.compressAndDownscale(rawImage: rawImage) else {
-                return rawImage
-            }
-
-            // Write to disk
-            try? compressedData.write(to: path, options: .atomic)
-            self.pruneDiskCacheIfNeeded()
-
-            return NSImage(data: compressedData)
+            try? processed.jpegData.write(to: path, options: .atomic)
+            self.schedulePruneIfNeeded()
+            return processed.image
         }
 
         inFlight[urlString] = task
@@ -126,14 +131,12 @@ final class AvatarImageCache {
             )
 
             for url in candidates {
-                if let rawImg = await self.fetchAndProcessImage(from: url) {
-                    let finalImg = self.compressAndDownscale(rawImage: rawImg)
-                    if let finalData = finalImg {
-                        try? finalData.write(to: path, options: .atomic)
-                        self.pruneDiskCacheIfNeeded()
-                        return NSImage(data: finalData)
-                    }
-                    return rawImg
+                if Task.isCancelled { return nil }
+                if let data = await self.fetchImageData(from: url),
+                   let processed = self.downscaleAndEncode(data: data) {
+                    try? processed.jpegData.write(to: path, options: .atomic)
+                    self.schedulePruneIfNeeded()
+                    return processed.image
                 }
             }
 
@@ -270,7 +273,7 @@ final class AvatarImageCache {
     nonisolated private func fetchGitLabAvatarFromJSON(apiURL: URL) async -> URL? {
         var req = URLRequest(url: apiURL)
         req.timeoutInterval = 3
-        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+        guard let (data, resp) = try? await Self.session.data(for: req),
               let http = resp as? HTTPURLResponse, http.statusCode == 200 else {
             return nil
         }
@@ -288,18 +291,17 @@ final class AvatarImageCache {
         return nil
     }
 
-    nonisolated private func fetchAndProcessImage(from url: URL) async -> NSImage? {
+    nonisolated private func fetchImageData(from url: URL) async -> Data? {
         var req = URLRequest(url: url)
         req.timeoutInterval = 3
-        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+        guard let (data, resp) = try? await Self.session.data(for: req),
               let http = resp as? HTTPURLResponse,
               http.statusCode == 200,
               let mime = http.mimeType?.lowercased(),
-              mime.hasPrefix("image/"),
-              let img = NSImage(data: data) else {
+              mime.hasPrefix("image/") else {
             return nil
         }
-        return img
+        return data
     }
 
     nonisolated private func fileURL(for url: URL) -> URL {
@@ -311,44 +313,48 @@ final class AvatarImageCache {
         return diskCacheURL.appendingPathComponent("\(hash).jpg")
     }
 
-    nonisolated private func compressAndDownscale(rawImage: NSImage) -> Data? {
-        guard let cgImage = rawImage.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+    nonisolated private func downscaleAndEncode(data: Data) -> (image: NSImage, jpegData: Data)? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else {
             return nil
         }
-        let width = CGFloat(cgImage.width)
-        let height = CGFloat(cgImage.height)
-        guard width > 0 && height > 0 else { return nil }
-
-        let scale = min(1.0, min(maxPixelDimension / width, maxPixelDimension / height))
-        let targetWidth = max(16, Int(width * scale))
-        let targetHeight = max(16, Int(height * scale))
-
-        let colorSpace = CGColorSpaceCreateDeviceRGB()
-        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue
-        guard let context = CGContext(
-            data: nil,
-            width: targetWidth,
-            height: targetHeight,
-            bitsPerComponent: 8,
-            bytesPerRow: 0,
-            space: colorSpace,
-            bitmapInfo: bitmapInfo
-        ) else {
+        let thumbOptions: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelDimension
+        ]
+        guard let thumbCG = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions as CFDictionary) else {
             return nil
         }
-        context.interpolationQuality = .high
-        context.draw(cgImage, in: CGRect(x: 0, y: 0, width: targetWidth, height: targetHeight))
-        guard let resizedCG = context.makeImage() else { return nil }
+        let image = NSImage(cgImage: thumbCG, size: NSSize(width: CGFloat(thumbCG.width), height: CGFloat(thumbCG.height)))
+        let rep = NSBitmapImageRep(cgImage: thumbCG)
+        guard let jpegData = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.85]) else {
+            return nil
+        }
+        return (image, jpegData)
+    }
 
-        let rep = NSBitmapImageRep(cgImage: resizedCG)
-        return rep.representation(using: .jpeg, properties: [.compressionFactor: 0.85])
+    nonisolated private func schedulePruneIfNeeded() {
+        let now = CFAbsoluteTimeGetCurrent()
+        pruneLock.lock()
+        guard now - lastPruneTime >= 60 else {
+            pruneLock.unlock()
+            return
+        }
+        lastPruneTime = now
+        pruneLock.unlock()
+
+        Task.detached(priority: .utility) { [weak self] in
+            self?.pruneDiskCacheIfNeeded()
+        }
     }
 
     nonisolated private func pruneDiskCacheIfNeeded() {
         let fileManager = FileManager.default
-        let caches = fileManager.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-        let dir = caches.appendingPathComponent("com.silica.avatars", isDirectory: true)
-        guard let files = try? fileManager.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey]) else { return }
+        guard let files = try? fileManager.contentsOfDirectory(
+            at: diskCacheURL,
+            includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey]
+        ) else { return }
 
         var totalSize: Int64 = 0
         var fileList: [(url: URL, size: Int64, date: Date)] = []
@@ -360,13 +366,12 @@ final class AvatarImageCache {
             fileList.append((file, Int64(size), date))
         }
 
-        let maxLimit: Int64 = 20 * 1024 * 1024 // 20 MB
-        if totalSize > maxLimit {
+        if totalSize > maxDiskBytes {
             fileList.sort { $0.date < $1.date } // oldest first
             for item in fileList {
                 try? fileManager.removeItem(at: item.url)
                 totalSize -= item.size
-                if totalSize < maxLimit * 3 / 4 { // prune down to 15MB
+                if totalSize < maxDiskBytes * 3 / 4 { // prune down to 15MB
                     break
                 }
             }

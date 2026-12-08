@@ -32,9 +32,12 @@ struct ProjectOpener {
         return key?.sheetParent ?? key ?? NSApp.mainWindow
     }
 
-    func open(url: URL) {
+    func open(url: URL, toast: WorkspaceModel.Toast? = nil) {
         do {
             let project = try store.register(url)
+            if let toast {
+                ExternalOpener.shared.queueToast(toast, for: project.id)
+            }
             if let emptyWindow = KeyEmptyWindow.shared.current,
                emptyWindow.window === activeHostWindow {
                 emptyWindow.openProjectInPlace(projectID: project.id, url: url)

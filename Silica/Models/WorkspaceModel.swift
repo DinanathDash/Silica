@@ -98,17 +98,19 @@ final class WorkspaceModel {
     var activeToast: Toast?
     @ObservationIgnored private var toastTask: Task<Void, Never>?
 
-    func showToast(_ message: String, title: String? = nil, isFailure: Bool = false) {
+    func showToast(_ message: String, title: String? = nil, isFailure: Bool = false, playSound: Bool = true) {
         if NSApp.isActive {
             // When user is in the app, only show in-app toast
             toastTask?.cancel()
-            if isFailure {
-                if NSSound(named: "Basso")?.play() != true {
-                    NSSound.beep()
-                }
-            } else {
-                if NSSound(named: "Glass")?.play() != true {
-                    NSSound.beep()
+            if playSound {
+                if isFailure {
+                    if NSSound(named: "Basso")?.play() != true {
+                        NSSound.beep()
+                    }
+                } else {
+                    if NSSound(named: "Glass")?.play() != true {
+                        NSSound.beep()
+                    }
                 }
             }
             activeToast = Toast(title: title, message: message, isFailure: isFailure)
@@ -142,6 +144,7 @@ final class WorkspaceModel {
     @ObservationIgnored private var watcher: ProjectWatcher?
     @ObservationIgnored private var terminationObserver: NSObjectProtocol?
     @ObservationIgnored private var isRestoringSession = false
+    @ObservationIgnored private var isClosed = false
     @ObservationIgnored private var sessionSaveTask: Task<Void, Never>?
 
     var name: String { root.name }
@@ -211,15 +214,29 @@ final class WorkspaceModel {
     }
 
     func close() {
+        guard !isClosed else { return }
         saveSession()
+        isClosed = true
+        sessionSaveTask?.cancel()
+        sessionSaveTask = nil
         toastTask?.cancel()
         toastTask = nil
         refreshTask?.cancel()
         refreshTask = nil
         treeFilterTask?.cancel()
         treeFilterTask = nil
+        treeFilterItems = nil
+        treeFilterResult = nil
+        sourceControl.clearCaches()
         // A video left playing would still be heard with its window gone.
         for buffer in buffers.values { buffer.pausePlayback() }
+        buffers.removeAll()
+        openTabs.removeAll()
+        diffTabs.removeAll()
+        activeDiff = nil
+        activeTab = nil
+        selections.removeAll()
+        selection = nil
         if let terminationObserver {
             NotificationCenter.default.removeObserver(terminationObserver)
             self.terminationObserver = nil
@@ -1321,6 +1338,7 @@ final class WorkspaceModel {
 
     /// Remembers the open tabs; called on changes (batched), on close and on quit.
     func saveSession() {
+        guard !isClosed else { return }
         sessionSaveTask?.cancel()
         sessionSaveTask = nil
         // Untitled tabs have nothing on disk to reopen.
@@ -1344,7 +1362,7 @@ final class WorkspaceModel {
     }
 
     private func scheduleSessionSave() {
-        guard !isRestoringSession else { return }
+        guard !isRestoringSession, !isClosed else { return }
         sessionSaveTask?.cancel()
         sessionSaveTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(1))

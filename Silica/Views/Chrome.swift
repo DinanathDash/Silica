@@ -35,6 +35,12 @@ enum Chrome {
             : .spring(response: 0.32, dampingFraction: 0.9)
     }
 
+    static var cloneMorph: Animation {
+        NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+            ? .easeOut(duration: 0.2)
+            : .spring(response: 0.38, dampingFraction: 0.88)
+    }
+
     static var softAppear: Animation { .smooth(duration: 0.32) }
 }
 

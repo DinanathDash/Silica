@@ -43,6 +43,8 @@ struct SettingsView: View {
     var onClose: (() -> Void)? = nil
     @AppStorage(SettingsView.paneKey) private var pane: Pane = .general
     @State private var search = ""
+    @State private var activeToast: WorkspaceModel.Toast?
+    @State private var toastTask: Task<Void, Never>?
     static let paneKey = "settingsTab"
 
     private var visiblePages: [Pane] {
@@ -155,6 +157,28 @@ struct SettingsView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(Color(nsColor: .controlBackgroundColor).opacity(0.2))
         }
+        .overlay(alignment: .bottomTrailing) {
+            if let toast = activeToast {
+                ToastCard(toast: toast) {
+                    toastTask?.cancel()
+                    withAnimation(.easeOut(duration: 0.2)) {
+                        activeToast = nil
+                    }
+                }
+                .padding(.trailing, 24)
+                .padding(.bottom, 24)
+                .transition(.asymmetric(
+                    insertion: .move(edge: .bottom).combined(with: .opacity),
+                    removal: .opacity
+                ))
+                .zIndex(9999)
+            }
+        }
+        .animation(.easeOut(duration: 0.2), value: activeToast?.id)
+        .onDisappear {
+            toastTask?.cancel()
+            toastTask = nil
+        }
         .frame(minWidth: 640, idealWidth: 760, maxWidth: .infinity,
                minHeight: 480, idealHeight: 560, maxHeight: .infinity)
     }
@@ -165,8 +189,25 @@ struct SettingsView: View {
         case .general: GeneralSettingsPane().id(Pane.general)
         case .fontsAndColors: FontsAndColorsSettingsPane().id(Pane.fontsAndColors)
         case .editor: EditorSettingsPane().id(Pane.editor)
-        case .sourceControl: GitControlsSettingsPane().id(Pane.sourceControl)
+        case .sourceControl: GitControlsSettingsPane(onShowToast: showToast).id(Pane.sourceControl)
         case .about: AboutSettingsView().id(Pane.about)
+        }
+    }
+
+    private func showToast(_ toast: WorkspaceModel.Toast) {
+        toastTask?.cancel()
+        if toast.isFailure {
+            if NSSound(named: "Basso")?.play() != true { NSSound.beep() }
+        } else {
+            if NSSound(named: "Glass")?.play() != true { NSSound.beep() }
+        }
+        activeToast = toast
+        toastTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.2)) {
+                activeToast = nil
+            }
         }
     }
 }
@@ -556,14 +597,18 @@ private struct EditorSettingsPane: View {
 
 /// Git Controls preferences: GitHub connection and git integration matching droppy-code.
 private struct GitControlsSettingsPane: View {
+    let onShowToast: (WorkspaceModel.Toast) -> Void
+
     @Bindable private var settings = EditorSettings.shared
     private var gitHub = GitHubProfileCache.shared
     @State private var gitVersion: String = ""
-    @State private var isShowingCloneSheet = false
+    @State private var isShowingClone = false
     @State private var showsTokenInput = false
     @State private var tokenInput = ""
 
     @Environment(\.openWindow) private var openWindow
+
+    private let inlineCloneHeight: CGFloat = 336
 
     var body: some View {
         VStack(alignment: .leading, spacing: Chrome.sectionSpacing) {
@@ -676,11 +721,42 @@ private struct GitControlsSettingsPane: View {
                     ChromeRowDivider()
 
                     ChromeRow(title: "Clone a repository", detail: "Clone one of your repositories or paste a URL and open in Silica.") {
-                        Button("Clone…") {
-                            isShowingCloneSheet = true
+                        Button(isShowingClone ? "Close" : "Clone…") {
+                            withAnimation(Chrome.cloneMorph) {
+                                isShowingClone.toggle()
+                            }
                         }
                         .glassButtonStyle()
                         .controlSize(.small)
+                        .disabled(gitHub.cloningTarget != nil)
+                    }
+
+                    if isShowingClone {
+                        VStack(spacing: 0) {
+                            ChromeRowDivider()
+                            GitHubCloneView(
+                                style: .settingsInline,
+                                onDismiss: {
+                                    withAnimation(Chrome.cloneMorph) {
+                                        isShowingClone = false
+                                    }
+                                },
+                                onCloned: { target, clonedURL in
+                                    withAnimation(Chrome.cloneMorph) {
+                                        isShowingClone = false
+                                    }
+                                    let toast = WorkspaceModel.Toast(
+                                        title: "Repository Cloned",
+                                        message: "Cloned \(target.repositoryName) into \((gitHub.cloneDirectoryPath as NSString).abbreviatingWithTildeInPath)",
+                                        isFailure: false
+                                    )
+                                    onShowToast(toast)
+                                    ProjectOpener(openWindow: openWindow).open(url: clonedURL, toast: toast)
+                                }
+                            )
+                            .frame(height: inlineCloneHeight)
+                        }
+                        .transition(VerticalMorphTransition(targetHeight: inlineCloneHeight + 1))
                     }
 
                     ChromeRowDivider()
@@ -693,6 +769,7 @@ private struct GitControlsSettingsPane: View {
                         .controlSize(.small)
                     }
                 }
+                .animation(Chrome.cloneMorph, value: isShowingClone)
             }
 
             // 2. Git Integration
@@ -714,13 +791,9 @@ private struct GitControlsSettingsPane: View {
                 }
             }
         }
-        .sheet(isPresented: $isShowingCloneSheet) {
-            GitHubCloneSheet { clonedURL in
-                ProjectOpener(openWindow: openWindow).open(url: clonedURL)
-            }
-        }
+        .animation(Chrome.cloneMorph, value: isShowingClone)
         .task {
-            loadGitVersion()
+            await loadGitVersion()
             await gitHub.checkStatus(force: false)
         }
     }
@@ -732,13 +805,25 @@ private struct GitControlsSettingsPane: View {
         }
     }
 
-    private func loadGitVersion() {
-        Task {
-            let res = await GitRunner.shared.run(arguments: ["--version"], in: URL(filePath: RealHome.path))
-            await MainActor.run {
-                gitVersion = res.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-            }
-        }
+    private func loadGitVersion() async {
+        let res = await GitRunner.shared.run(arguments: ["--version"], in: URL(filePath: RealHome.path))
+        guard !Task.isCancelled else { return }
+        gitVersion = res.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
+private struct VerticalMorphTransition: Transition {
+    let targetHeight: CGFloat
+
+    static var properties: TransitionProperties {
+        TransitionProperties(hasMotion: true)
+    }
+
+    func body(content: Content, phase: TransitionPhase) -> some View {
+        content
+            .frame(height: phase.isIdentity ? targetHeight : 0, alignment: .top)
+            .opacity(phase.isIdentity ? 1 : 0)
+            .clipped()
     }
 }
 

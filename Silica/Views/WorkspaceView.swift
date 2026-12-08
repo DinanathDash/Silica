@@ -96,7 +96,6 @@ struct WorkspaceWindow: View {
         }
         let resolvedURL = (try? RecentProjectsStore.shared.resolveURL(for: projectID)) ?? url
         let newWorkspace = WorkspaceModel(rootURL: resolvedURL)
-        newWorkspace.isSidebarVisible = emptyController?.isSidebarVisible ?? true
         if let emptyController, KeyEmptyWindow.shared.current === emptyController {
             KeyEmptyWindow.shared.current = nil
         }
