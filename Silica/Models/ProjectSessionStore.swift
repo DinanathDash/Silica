@@ -11,11 +11,27 @@ struct ProjectSession: Codable {
         var topLine: Int?
     }
 
+    /// One pane's tabs, by their paths, while the editor area is split.
+    struct Pane: Codable {
+        var id: PaneLayout.PaneID
+        var tabs: [String]
+        var activeTab: String?
+    }
+
+    /// How the editor area was divided, and which tabs each pane had.
+    struct Split: Codable {
+        var layout: PaneLayout
+        var panes: [Pane]
+        var focused: PaneLayout.PaneID
+    }
+
     var tabs: [Tab]
     var activeTab: String?
     var isSidebarVisible: Bool
     var isTerminalVisible: Bool?
     var isSourceControlVisible: Bool?
+    /// `nil` with a single pane, and in sessions saved before there were panes.
+    var split: Split?
     var savedAt: Date
 }
 

@@ -45,7 +45,7 @@ struct TerminalCard: View {
                 Image(systemName: "plus")
             }
             .buttonStyle(.titleBarIcon)
-            .liquidGlassTooltip("New Terminal (⌃⇧`)")
+            .liquidGlassTooltip(KeybindSettings.shared.help("New Terminal", for: .newTerminal))
             Button {
                 workspace.closeTerminal()
             } label: {
@@ -59,7 +59,7 @@ struct TerminalCard: View {
                 Image(systemName: "chevron.down")
             }
             .buttonStyle(.titleBarIcon)
-            .liquidGlassTooltip("Hide Terminal (⌃`)")
+            .liquidGlassTooltip(KeybindSettings.shared.help("Hide Terminal", for: .toggleTerminal))
         }
         .foregroundStyle(.secondary)
         .padding(.horizontal, 6)
@@ -182,8 +182,12 @@ private struct TerminalTabBar: View {
             .task(id: drag?.tab) {
                 guard drag != nil else { return }
                 var last = Date.now
-                while !Task.isCancelled {
-                    try? await Task.sleep(for: .milliseconds(16))
+                while !Task.isCancelled && drag != nil {
+                    do {
+                        try await Task.sleep(for: .milliseconds(16))
+                    } catch {
+                        return
+                    }
                     let now = Date.now
                     autoscroll(elapsed: now.timeIntervalSince(last))
                     last = now
@@ -336,7 +340,7 @@ struct TerminalToggleButton: View {
         .buttonStyle(.titleBarIcon)
         // Tinted while it's on, like the Search button in the sidebar's header.
         .foregroundStyle(workspace.isTerminalVisible ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary))
-        .liquidGlassTooltip(workspace.isTerminalVisible ? "Hide Terminal (⌃`)" : "Show Terminal (⌃`)")
+        .liquidGlassTooltip(KeybindSettings.shared.help(workspace.isTerminalVisible ? "Hide Terminal" : "Show Terminal", for: .toggleTerminal))
     }
 }
 

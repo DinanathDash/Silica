@@ -8,7 +8,8 @@ import PDFKit
 import UniformTypeIdentifiers
 
 /// One open file. Text files own a live `TextController` so each tab keeps
-/// its own undo history, selection and scroll position.
+/// its own undo history, selection and scroll position; a file open in several
+/// panes has an editor for each, on the same text.
 @Observable
 final class EditorBuffer: Identifiable {
     enum Content {
@@ -52,6 +53,8 @@ final class EditorBuffer: Identifiable {
 
     var cursor = CursorStatus()
     var indentation = EditorTextView.Indentation(usesTabs: false, width: 4)
+    /// Incremented whenever the buffer's text changes.
+    var textRevision = 0
 
     /// Markdown, CSV and HTML files can switch between their source and a rendered preview;
     /// `nil` for every other kind of file.
@@ -67,8 +70,132 @@ final class EditorBuffer: Identifiable {
     var id: URL { url }
     var name: String { url.lastPathComponent }
 
+    /// The file's editor: the one in the pane last used, when several panes show it.
     var textController: TextController? {
+        currentPane.flatMap { editor(in: $0) } ?? firstEditor
+    }
+
+    // MARK: Editors
+
+    /// The editor the file was opened with.
+    private var firstEditor: TextController? {
         if case .text(let controller) = content { controller } else { nil }
+    }
+
+    /// Whether the file can be open in several panes at once: text, which each
+    /// pane gets its own editor on. An image, a PDF or a video has one view.
+    var allowsSeveralPanes: Bool { firstEditor != nil }
+
+    /// Each pane's editor on the text. Made as panes ask, which the views do.
+    @ObservationIgnored private var editors: [PaneLayout.PaneID: TextController] = [:]
+    /// The pane last used with this file, whose editor commands and the status
+    /// bar go by.
+    @ObservationIgnored private var currentPane: PaneLayout.PaneID?
+    /// The pane that shows the preview, which a file has one view of. Other panes
+    /// with the file show its text.
+    private(set) var auxiliaryPane: PaneLayout.PaneID?
+
+    /// The editor a pane shows the text in. The first pane to ask gets the one the
+    /// file was opened with; another gets its own, starting where the file's
+    /// current editor is.
+    func editor(in pane: PaneLayout.PaneID) -> TextController? {
+        guard let firstEditor else { return nil }
+        if let editor = editors[pane] { return editor }
+        let model = currentPane.flatMap { editors[$0] } ?? editors.values.first
+        let editor: TextController
+        if !editors.values.contains(where: { $0 === firstEditor }) {
+            editor = firstEditor
+        } else {
+            editor = TextController(sharing: firstEditor)
+        }
+        // With no other pane showing the file, the editor is where it was left.
+        if let model { editor.adoptPosition(of: model) }
+        editors[pane] = editor
+        return editor
+    }
+
+    /// The pane in use shows this file: its editor is the file's from here on.
+    func setCurrentPane(_ pane: PaneLayout.PaneID) {
+        guard currentPane != pane else { return }
+        // Made before the pane is the current one, so it starts where the editor
+        // that was current is.
+        _ = editor(in: pane)
+        currentPane = pane
+        textController?.updateStatus()
+    }
+
+    /// The preview is being shown in this pane.
+    func setAuxiliaryPane(_ pane: PaneLayout.PaneID) {
+        auxiliaryPane = pane
+    }
+
+    /// The file's tab went from one pane to another, and what it showed goes along.
+    func movePane(from source: PaneLayout.PaneID, to target: PaneLayout.PaneID) {
+        if editors[target] == nil, let editor = editors.removeValue(forKey: source) {
+            editors[target] = editor
+        }
+        if currentPane == source { currentPane = target }
+        moveAuxiliaryPane(from: source, to: target)
+    }
+
+    /// The tab that showed the preview joined a pane that has the
+    /// file open too: that pane shows it now.
+    func moveAuxiliaryPane(from source: PaneLayout.PaneID, to target: PaneLayout.PaneID) {
+        if auxiliaryPane == source { auxiliaryPane = target }
+    }
+
+    /// Lets go of the editors of panes that no longer have a tab for the file.
+    func keepEditors(in panes: [PaneLayout.PaneID]) {
+        for (pane, _) in editors where !panes.contains(pane) {
+            editors[pane] = nil
+        }
+        if let pane = currentPane, !panes.contains(pane) {
+            currentPane = panes.first
+            textController?.updateStatus()
+        }
+        if let pane = auxiliaryPane, !panes.contains(pane) {
+            auxiliaryPane = nil
+            // The pane that showed the preview closed its tab. It closes
+            // with it, rather than turn up in a pane that was showing the text.
+            if !panes.isEmpty, isShowingPreview {
+                isShowingPreview = false
+            }
+        }
+        // With every tab closed there's nothing left to refresh or keep alive.
+        if panes.isEmpty {
+            previewRefresh?.cancel()
+            previewRefresh = nil
+            autoSaveTask?.cancel()
+            autoSaveTask = nil
+            preview?.unloadPage()
+            preview = nil
+        }
+    }
+
+    /// The text was edited, in whichever editor.
+    func textDidChange() {
+        schedulePreviewRefresh()
+    }
+
+    @ObservationIgnored private var previewRefresh: Task<Void, Never>?
+
+    /// Brings the preview up to date with the text, once typing pauses: it can be
+    /// in view beside the editor, in another pane.
+    private func schedulePreviewRefresh() {
+        guard isShowingPreview, preview != nil else { return }
+        previewRefresh?.cancel()
+        previewRefresh = Task { [weak self] in
+            do {
+                try await Task.sleep(for: .milliseconds(400))
+            } catch {
+                return
+            }
+            guard !Task.isCancelled, let self, self.isShowingPreview,
+                  let preview = self.preview, let controller = self.textController else { return }
+            preview.topVisibleLine { line in
+                preview.show(controller.textView.string, line: line)
+            }
+        }
     }
 
     /// A decoded image shown read-only in the editor card.
@@ -170,6 +297,7 @@ final class EditorBuffer: Identifiable {
         }
 
         @ObservationIgnored let player = AVPlayer()
+        @ObservationIgnored private var loadTask: Task<Void, Never>?
         let byteCount: Int64
         private(set) var state = State.loading
         /// As shown, after the track's rotation; `nil` when there's no picture.
@@ -179,13 +307,15 @@ final class EditorBuffer: Identifiable {
         init(url: URL, byteCount: Int64) {
             self.byteCount = byteCount
             let asset = AVURLAsset(url: url)
-            Task { [weak self] in
+            loadTask = Task { [weak self] in
                 // Reading a movie's header can take a while on a slow disk; the card
                 // stays empty until it's known whether there is anything to play.
                 let isPlayable = (try? await asset.load(.isPlayable)) ?? false
+                guard !Task.isCancelled else { return }
                 let duration = try? await asset.load(.duration)
+                guard !Task.isCancelled else { return }
                 let pixelSize = await Self.pixelSize(of: asset)
-                guard let self else { return }
+                guard !Task.isCancelled, let self else { return }
                 guard isPlayable else {
                     state = .unplayable
                     return
@@ -195,6 +325,11 @@ final class EditorBuffer: Identifiable {
                 player.replaceCurrentItem(with: AVPlayerItem(asset: asset))
                 state = .ready
             }
+        }
+
+        deinit {
+            loadTask?.cancel()
+            player.pause()
         }
 
         private static func pixelSize(of asset: AVURLAsset) async -> CGSize? {
@@ -309,6 +444,9 @@ final class EditorBuffer: Identifiable {
 
     deinit {
         pausePlayback()
+        autoSaveTask?.cancel()
+        previewRefresh?.cancel()
+        preview?.unloadPage()
     }
 
     // MARK: Status
@@ -402,9 +540,11 @@ final class EditorBuffer: Identifiable {
         preview.onType = { [weak self] characters in
             guard let self else { return }
             self.isShowingPreview = false
-            // Once the editor is back in the card, type the character there.
+            // Once the editor is back in the card, type the character there: the
+            // editor of the pane the preview was in.
             DispatchQueue.main.async {
-                controller.textView.insertText(characters, replacementRange: controller.textView.selectedRange())
+                guard let textView = self.textController?.textView else { return }
+                textView.insertText(characters, replacementRange: textView.selectedRange())
             }
         }
         return preview
@@ -423,7 +563,7 @@ final class EditorBuffer: Identifiable {
         isDirty = false
         isMissingOnDisk = false
         isChangedOnDisk = false
-        controller.scheduleGitDiffUpdate(delay: .zero)
+        for editor in editors.values { editor.scheduleGitDiffUpdate(delay: .zero) }
         NotificationCenter.default.post(name: .fileDidSave, object: url)
     }
 

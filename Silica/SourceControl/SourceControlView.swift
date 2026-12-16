@@ -282,6 +282,6 @@ struct SourceControlToggleButton: View {
         }
         .buttonStyle(.titleBarIcon)
         .foregroundStyle(workspace.isSourceControlVisible ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary))
-        .liquidGlassTooltip(workspace.isSourceControlVisible ? "Hide Source Control (⌃⇧G)" : "Show Source Control (⌃⇧G)")
+        .liquidGlassTooltip(KeybindSettings.shared.help(workspace.isSourceControlVisible ? "Hide Source Control" : "Show Source Control", for: .sourceControl))
     }
 }

@@ -1,6 +1,7 @@
 import AppKit
 
-/// The editor's text view: an NSTextView that also draws indent guides.
+/// The editor's text view: an NSTextView that also draws indent guides and,
+/// when turned on, marks for invisible characters.
 ///
 /// Guides are thin vertical lines at each indentation level, drawn behind the text
 /// (TextKit 2 renders text in layers above the view's own drawing). A line indented
@@ -15,6 +16,10 @@ final class EditorTextView: NSTextView {
 
     var showsIndentGuides = EditorSettings.shared.showsIndentGuides {
         didSet { needsDisplay = true }
+    }
+
+    var showsInvisibles = EditorSettings.shared.showsInvisibles {
+        didSet { if showsInvisibles != oldValue { needsDisplay = true } }
     }
 
     /// How the file indents, detected from the text when it opens or reloads.
@@ -34,6 +39,24 @@ final class EditorTextView: NSTextView {
 
     private var cachedIndentation: Indentation?
 
+    private struct CachedInvisibles {
+        let font: NSFont
+        let isDark: Bool
+        let space: CTLine
+        let tab: CTLine
+        let lineEnd: CTLine
+    }
+    private var cachedInvisibles: CachedInvisibles?
+
+    /// The extra carets (see EditorTextView+Carets.swift).
+    let caretState = CaretState()
+
+    deinit {
+        for observer in caretState.focusObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
+
     var indentation: Indentation {
         if let cachedIndentation { return cachedIndentation }
         let detected = Self.detectIndentation(in: (textStorage?.string ?? "") as NSString)
@@ -45,6 +68,27 @@ final class EditorTextView: NSTextView {
     /// as in VS Code, so editing doesn't flip it.
     func redetectIndentation() {
         cachedIndentation = nil
+    }
+
+    /// Whether a point in the window is under something that floats over the text
+    /// (the status bar). It isn't an AppKit view, so the text view still gets the
+    /// pointer's moves there, and would show its I-beam over the bar's buttons.
+    var isCovered: ((NSPoint) -> Bool)?
+
+    override func mouseMoved(with event: NSEvent) {
+        if isCovered?(event.locationInWindow) == true {
+            NSCursor.arrow.set()
+        } else {
+            super.mouseMoved(with: event)
+        }
+    }
+
+    override func cursorUpdate(with event: NSEvent) {
+        if isCovered?(event.locationInWindow) == true {
+            NSCursor.arrow.set()
+        } else {
+            super.cursorUpdate(with: event)
+        }
     }
 
     override func mouseDown(with event: NSEvent) {
@@ -59,6 +103,7 @@ final class EditorTextView: NSTextView {
         if GitInlineDiffZoneController.shared.isVisible {
             GitInlineDiffZoneController.shared.close()
         }
+        caretsDidSeeTextChange()
         // Guides follow the text, so any edit can move them.
         setNeedsDisplay(visibleRect)
     }
@@ -68,7 +113,38 @@ final class EditorTextView: NSTextView {
             GitInlineDiffZoneController.shared.close()
             return
         }
+        if hasExtraCarets {
+            removeExtraCarets()
+            return
+        }
         super.cancelOperation(sender)
+    }
+
+    // Extra carets move with the text's layout, and show only while the editor has focus.
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        if hasExtraCarets { updateCaretIndicators() }
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        observeFocusForCarets()
+    }
+
+    // The window still has the old first responder while these run, so they say which
+    // way the focus went.
+
+    override func becomeFirstResponder() -> Bool {
+        let became = super.becomeFirstResponder()
+        if became, hasExtraCarets { updateCaretIndicators(isFirstResponder: true) }
+        return became
+    }
+
+    override func resignFirstResponder() -> Bool {
+        let resigned = super.resignFirstResponder()
+        if resigned, hasExtraCarets { updateCaretIndicators(isFirstResponder: false) }
+        return resigned
     }
 
     /// TextKit 2 can move its viewport toward `range` without scrolling the view when
@@ -82,8 +158,12 @@ final class EditorTextView: NSTextView {
 
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
+        drawExtraSelections(in: dirtyRect)
         if showsIndentGuides {
             drawIndentGuides(in: dirtyRect)
+        }
+        if showsInvisibles {
+            drawInvisibles(in: dirtyRect)
         }
     }
 
@@ -154,6 +234,90 @@ final class EditorTextView: NSTextView {
             for level in 0..<guides {
                 let x = (baseX + CGFloat(level * unit) * charWidth) * scale
                 NSRect(x: x.rounded() / scale, y: origin.y + frame.minY, width: 1, height: frame.height).fill()
+            }
+            return true
+        }
+    }
+
+    /// Draws a faint mark where each space (·), tab (→) and line end (¬) is.
+    /// Like the guides, the marks are drawn behind the text: whitespace has no
+    /// glyph of its own, so nothing covers them.
+    private func drawInvisibles(in dirtyRect: NSRect) {
+        guard let layoutManager = textLayoutManager,
+              let storage = textStorage, storage.length > 0,
+              let font else { return }
+
+        guard let context = NSGraphicsContext.current?.cgContext else { return }
+
+        let origin = textContainerOrigin
+        let isDark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+        let marks: CachedInvisibles
+        if let cached = cachedInvisibles, cached.font == font, cached.isDark == isDark {
+            marks = cached
+        } else {
+            let attributes: [NSAttributedString.Key: Any] = [
+                .font: font,
+                NSAttributedString.Key(kCTForegroundColorAttributeName as String): SyntaxTheme.invisible.cgColor,
+            ]
+            func mark(_ string: String) -> CTLine {
+                CTLineCreateWithAttributedString(NSAttributedString(string: string, attributes: attributes))
+            }
+            let created = CachedInvisibles(
+                font: font,
+                isDark: isDark,
+                space: mark("\u{00B7}"),
+                tab: mark("\u{2192}"),
+                lineEnd: mark("\u{00AC}")
+            )
+            cachedInvisibles = created
+            marks = created
+        }
+        let space = marks.space
+        let tab = marks.tab
+        let lineEnd = marks.lineEnd
+        // Core Text draws upward from the baseline; the view is flipped.
+        let textMatrix = context.textMatrix
+        context.textMatrix = CGAffineTransform(scaleX: 1, y: -1)
+        defer { context.textMatrix = textMatrix }
+        let top = CGPoint(x: 0, y: max(0, dirtyRect.minY - origin.y))
+        let start = layoutManager.textLayoutFragment(for: top)?.rangeInElement.location
+            ?? layoutManager.documentRange.location
+
+        layoutManager.enumerateTextLayoutFragments(from: start, options: [.ensuresLayout]) { fragment in
+            let frame = fragment.layoutFragmentFrame
+            guard frame.minY + origin.y <= dirtyRect.maxY else { return false }
+
+            for line in fragment.textLineFragments {
+                let text = line.attributedString.string as NSString
+                let range = line.characterRange
+                let bounds = line.typographicBounds
+                let lineOrigin = CGPoint(x: origin.x + frame.minX + bounds.minX, y: origin.y + frame.minY + bounds.minY)
+                guard lineOrigin.y <= dirtyRect.maxY, lineOrigin.y + bounds.height >= dirtyRect.minY else { continue }
+                let baseline = lineOrigin.y + line.glyphOrigin.y
+
+                // Only the stretch of a long row that's being drawn: start at the
+                // character at the left edge and stop past the right one.
+                var first = range.location
+                let left = dirtyRect.minX - lineOrigin.x
+                if left > 0 {
+                    let probe = CGPoint(x: left, y: bounds.height / 2)
+                    first = max(range.location, line.characterIndex(for: probe) - 1)
+                }
+                for index in first..<NSMaxRange(range) {
+                    let mark: CTLine
+                    switch text.character(at: index) {
+                    case 0x20: mark = space
+                    case 0x09: mark = tab
+                    case 0x0D, 0x2028, 0x2029: mark = lineEnd
+                    // `\r\n` is one line end, marked at its `\r`.
+                    case 0x0A where index == 0 || text.character(at: index - 1) != 0x0D: mark = lineEnd
+                    default: continue
+                    }
+                    let x = lineOrigin.x + line.locationForCharacter(at: index).x
+                    if x > dirtyRect.maxX { break }
+                    context.textPosition = CGPoint(x: x, y: baseline)
+                    CTLineDraw(mark, context)
+                }
             }
             return true
         }

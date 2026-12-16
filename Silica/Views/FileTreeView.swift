@@ -176,6 +176,8 @@ struct FileTreeView: View {
             ))
             .background(FileTreeDragSource(rows: rows, isEnabled: workspace.treeEdit == nil) { url in
                 draggedURL = workspace.selections.contains(url) ? nil : url
+            } onOptionClick: { url in
+                workspace.openInNewPane(url)
             })
             .background(SystemHighlightRemover())
             .overlay(alignment: .top) {
@@ -571,6 +573,8 @@ private struct FileTreeDragSource: NSViewRepresentable {
     let rows: [FileTreeView.TreeRow]
     let isEnabled: Bool
     let onDragStart: (URL) -> Void
+    /// A file was clicked with ⌥ held, which opens it in a new pane.
+    let onOptionClick: (URL) -> Void
 
     func makeNSView(context: Context) -> SourceView { SourceView() }
 
@@ -578,6 +582,7 @@ private struct FileTreeDragSource: NSViewRepresentable {
         view.rows = rows
         view.isEnabled = isEnabled
         view.onDragStart = onDragStart
+        view.onOptionClick = onOptionClick
     }
 
     static func dismantleNSView(_ view: SourceView, coordinator: ()) {
@@ -588,6 +593,7 @@ private struct FileTreeDragSource: NSViewRepresentable {
         var rows: [FileTreeView.TreeRow] = []
         var isEnabled = true
         var onDragStart: (URL) -> Void = { _ in }
+        var onOptionClick: (URL) -> Void = { _ in }
         private var monitor: Any?
         private var press: Press?
         private var draggedPress: Press?
@@ -628,6 +634,15 @@ private struct FileTreeDragSource: NSViewRepresentable {
                 self.press = nil
                 startDrag(press, with: event)
                 return nil
+            case .leftMouseUp:
+                // A click on a file with ⌥ and no other modifier: the file opens in a
+                // new pane. Before the list gets the click, which then selects the
+                // row and opens the file where it now is already.
+                let modifiers = press?.event.modifierFlags.intersection([.option, .command, .shift, .control])
+                if let press, modifiers == .option, !press.url.hasDirectoryPath {
+                    onOptionClick(press.url)
+                }
+                press = nil
             default:
                 press = nil
             }
@@ -735,12 +750,21 @@ private struct FileNodeRow: View {
         workspace.gitStatus(for: node.url)
     }
 
+    private var symlinkTooltip: String {
+        let prefix = node.isBrokenSymlink ? "Broken symlink" : "Symlink"
+        if let target = node.symlinkTarget, !target.isEmpty {
+            return "\(prefix) → \(target)"
+        }
+        return prefix
+    }
+
     var body: some View {
         HStack(spacing: 4) {
             disclosureChevron
             Group {
                 FileIcon(url: node.url, isDirectory: node.isDirectory, isExpanded: isOpen,
-                         width: EditorSettings.shared.sidebarIconWidth)
+                         width: EditorSettings.shared.sidebarIconWidth,
+                         isSymbolicLink: node.isSymbolicLink)
                     .padding(.trailing, 2)
                 if isRenaming {
                     NameField(initialName: node.name, selectsExtension: node.isDirectory) { name in
@@ -751,6 +775,12 @@ private struct FileNodeRow: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
                         .foregroundStyle(gitStatus?.badgeColor ?? Color.primary)
+                    if node.isSymbolicLink {
+                        Image(systemName: "link")
+                            .font(.system(size: max(EditorSettings.shared.sidebarFontSize - 2.5, 9), weight: .medium))
+                            .foregroundStyle(node.isBrokenSymlink ? AnyShapeStyle(.orange) : AnyShapeStyle(.secondary))
+                            .liquidGlassTooltip(symlinkTooltip)
+                    }
                 }
             }
             // Dotfiles and gitignored items fade back but stay clickable.
@@ -827,6 +857,7 @@ private struct FileNodeMenu: View {
     var body: some View {
         if !node.isDirectory {
             Button("Open") { workspace.open(node.url) }
+            Button("Open in New Pane") { workspace.openInNewPane(node.url) }
             Divider()
         }
         let folder = node.isDirectory ? node.url : node.url.deletingLastPathComponent()
@@ -946,7 +977,7 @@ private struct NewItemRow: View {
         HStack(spacing: 4) {
             Color.clear.frame(width: 12, height: 16)
             FileIcon(url: folder.appending(path: "untitled"), isDirectory: isDirectory,
-                     width: EditorSettings.shared.sidebarIconWidth)
+                     width: EditorSettings.shared.sidebarIconWidth, isSymbolicLink: false)
                 .padding(.trailing, 2)
             NameField(initialName: "", selectsExtension: true) { name in
                 if let name {

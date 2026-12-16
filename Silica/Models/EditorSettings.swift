@@ -33,6 +33,7 @@ final class EditorSettings {
         static let indentsWithTabs = "editorIndentsWithTabs"
         static let showsLineNumbers = "editorShowsLineNumbers"
         static let showsIndentGuides = "editorShowsIndentGuides"
+        static let showsInvisibles = "editorShowsInvisibles"
         static let showsMinimap = "editorShowsMinimap"
         static let syntaxTheme = "syntaxTheme"
         static let appearance = "appearance"
@@ -138,6 +139,15 @@ final class EditorSettings {
         }
     }
 
+    /// Light marks for spaces, tabs and line ends.
+    var showsInvisibles: Bool {
+        didSet {
+            guard showsInvisibles != oldValue else { return }
+            store(showsInvisibles, Key.showsInvisibles, isDefault: !showsInvisibles)
+            NotificationCenter.default.post(name: .editorSettingsDidChange, object: self)
+        }
+    }
+
     /// An overview of the file down the editor's right edge.
     var showsMinimap: Bool {
         didSet {
@@ -236,6 +246,7 @@ final class EditorSettings {
         indentsWithTabs = defaults.bool(forKey: Key.indentsWithTabs)
         showsLineNumbers = defaults.object(forKey: Key.showsLineNumbers) as? Bool ?? true
         showsIndentGuides = defaults.object(forKey: Key.showsIndentGuides) as? Bool ?? true
+        showsInvisibles = defaults.bool(forKey: Key.showsInvisibles)
         showsMinimap = defaults.bool(forKey: Key.showsMinimap)
         syntaxTheme = defaults.string(forKey: Key.syntaxTheme).flatMap(SyntaxTheme.init(rawValue:)) ?? .default
         appearance = defaults.string(forKey: Key.appearance).flatMap(Appearance.init(rawValue:)) ?? .system
@@ -307,24 +318,27 @@ final class EditorSettings {
     // MARK: Keyboard
 
     private var keyMonitor: Any?
+    private static let zoomIn = Keybind(key: "=", modifiers: .command)!
 
-    /// Lets ⌘= (no Shift) zoom in too, the way most apps treat it, and ⌥Z toggle
-    /// word wrap.
+    /// Lets ⌘= (no Shift) zoom in too, the way most apps treat it, and Toggle Word
+    /// Wrap's keybind (⌥Z by default) work while the editor has focus.
     ///
     /// The View menu's "Increase Font Size" item is bound to ⌘+, which on a US
-    /// keyboard needs Shift; menus can't also match the unshifted key.
+    /// keyboard needs Shift; menus can't also match the unshifted key. ⌘= is left
+    /// alone once a keybind uses it.
     func installKeyboardShortcuts() {
         guard keyMonitor == nil else { return }
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            let flags = event.modifierFlags.intersection([.command, .shift, .option, .control])
-            guard let self else { return event }
-            if flags == .command, event.charactersIgnoringModifiers == "=" {
+            let keybinds = KeybindSettings.shared
+            guard let self, !keybinds.isRecorderWindow(event.window),
+                  let pressed = Keybind(event: event) else { return event }
+            if keybinds.isSameKeystroke(pressed, Self.zoomIn), !keybinds.isBound(pressed) {
                 self.increaseFontSize()
                 return nil
             }
             // ⌥Z, as in VS Code. Also in the View menu, but an editor with focus would
-            // otherwise type "Ω".
-            if flags == .option, event.charactersIgnoringModifiers?.lowercased() == "z",
+            // otherwise type "Ω". The same goes for any ⌥ + letter keybind it's given.
+            if keybinds.isKeybind(pressed, of: .toggleWordWrap), pressed.typesCharacter,
                event.window?.attachedSheet == nil, NSApp.modalWindow == nil,
                event.window?.firstResponder is EditorTextView {
                 self.wrapsLines.toggle()

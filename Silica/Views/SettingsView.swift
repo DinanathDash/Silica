@@ -5,7 +5,7 @@ import UniformTypeIdentifiers
 /// metrics, native switch toggles, and centered detail content.
 struct SettingsView: View {
     enum Pane: String, CaseIterable, Identifiable {
-        case general, fontsAndColors, editor, sourceControl, about
+        case general, fontsAndColors, editor, keybinds, sourceControl, about
 
         var id: String { rawValue }
 
@@ -14,6 +14,7 @@ struct SettingsView: View {
             case .general: "General"
             case .fontsAndColors: "Fonts & Colors"
             case .editor: "Editor"
+            case .keybinds: "Keybinds"
             case .sourceControl: "Git Controls"
             case .about: "About"
             }
@@ -24,6 +25,7 @@ struct SettingsView: View {
             case .general: "gearshape"
             case .fontsAndColors: "paintpalette"
             case .editor: "text.cursor"
+            case .keybinds: "keyboard"
             case .sourceControl: "arrow.triangle.branch"
             case .about: "info.circle"
             }
@@ -33,7 +35,8 @@ struct SettingsView: View {
             switch self {
             case .general: ["appearance", "theme", "dark", "light", "background", "translucent", "opaque", "glass", "restore", "tabs", "command line", "silica", "update", "terminal", "notifications", "logs", "diagnostics"]
             case .fontsAndColors: ["font", "size", "colors", "syntax", "theme", "sidebar", "family", "monospaced", "code"]
-            case .editor: ["lines", "line numbers", "indent", "guides", "minimap", "wrap", "tab width", "spaces"]
+            case .editor: ["lines", "line numbers", "indent", "guides", "invisibles", "minimap", "wrap", "tab width", "spaces"]
+            case .keybinds: ["keybinds", "keyboard", "shortcuts", "preset", "hotkeys", "bindings", "reset"]
             case .sourceControl: ["git", "github", "commit", "messages", "pull request", "branch", "clone", "controls"]
             case .about: ["version", "build", "license", "acknowledgements", "copyright", "sparkle", "ghostty"]
             }
@@ -189,6 +192,7 @@ struct SettingsView: View {
         case .general: GeneralSettingsPane().id(Pane.general)
         case .fontsAndColors: FontsAndColorsSettingsPane().id(Pane.fontsAndColors)
         case .editor: EditorSettingsPane().id(Pane.editor)
+        case .keybinds: KeybindSettingsPane().id(Pane.keybinds)
         case .sourceControl: GitControlsSettingsPane(onShowToast: showToast).id(Pane.sourceControl)
         case .about: AboutSettingsView().id(Pane.about)
         }
@@ -203,7 +207,11 @@ struct SettingsView: View {
         }
         activeToast = toast
         toastTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            do {
+                try await Task.sleep(for: .seconds(5))
+            } catch {
+                return
+            }
             guard !Task.isCancelled else { return }
             withAnimation(.easeOut(duration: 0.2)) {
                 activeToast = nil
@@ -555,6 +563,10 @@ private struct EditorSettingsPane: View {
                         SettingsSwitch(isOn: $settings.showsMinimap)
                     }
                     ChromeRowDivider()
+                    ChromeRow(title: "Show invisible characters", detail: "Draw faint marks for spaces, tabs, and line endings") {
+                        SettingsSwitch(isOn: $settings.showsInvisibles)
+                    }
+                    ChromeRowDivider()
                     ChromeRow(title: "Wrap long lines", detail: "Wrap lines to editor width instead of scrolling sideways") {
                         SettingsSwitch(isOn: $settings.wrapsLines)
                     }
@@ -827,4 +839,295 @@ private struct VerticalMorphTransition: Transition {
     }
 }
 
+// MARK: - Keybinds
+
+/// Keybind configuration, preset switching, and keystroke recording.
+private struct KeybindSettingsPane: View {
+    @Bindable private var keybinds = KeybindSettings.shared
+    @State private var recording: ConfigKeyCommand?
+    @State private var restoreError: String?
+    /// A preset chosen while some keybinds are custom, waiting for the user to confirm
+    /// that switching drops them.
+    @State private var pendingPreset: KeybindFile?
+
+    /// The active preset, and whether keybinds have been changed on top of it.
+    private var presetLabel: String {
+        let title = keybinds.activePreset.title
+        return keybinds.hasCustomKeybinds ? "\(title) (Custom)" : title
+    }
+
+    /// Switches presets, asking first if that would drop custom keybinds.
+    private var presetSelection: Binding<KeybindFile.ID> {
+        Binding {
+            keybinds.activePresetId
+        } set: { id in
+            guard id != keybinds.activePresetId,
+                  let preset = keybinds.presets.first(where: { $0.id == id }) else { return }
+            if keybinds.hasCustomKeybinds {
+                pendingPreset = preset
+            } else {
+                try? keybinds.setActivePreset(id: id)
+            }
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Chrome.sectionSpacing) {
+            ChromeSection(title: "Preset") {
+                ChromeCard {
+                    ChromeRow(title: "Preset", detail: "Base shortcut layout for editor, sidebar, and panes") {
+                        Menu(presetLabel) {
+                            // A picker, so the active preset has a checkmark.
+                            Picker("Preset", selection: presetSelection) {
+                                ForEach(keybinds.presets) { preset in
+                                    Text(preset.title).tag(preset.id)
+                                }
+                            }
+                            .pickerStyle(.inline)
+                            .labelsHidden()
+                        }
+                        .fixedSize()
+                    }
+                }
+            }
+
+            ChromeSection(title: "Configurable") {
+                ChromeCard {
+                    ForEach(Array(ConfigKeyCommand.allCases.enumerated()), id: \.element.id) { index, command in
+                        if index > 0 { ChromeRowDivider() }
+                        ChromeRow(title: keybinds.title(for: command)) {
+                            HStack(spacing: 8) {
+                                if let clash = keybinds.layoutClash(for: command) {
+                                    Image(systemName: "exclamationmark.triangle.fill")
+                                        .foregroundStyle(.orange)
+                                        .liquidGlassTooltip("Same keystroke as \(clash) on this keyboard layout")
+                                        .accessibilityLabel("Same keystroke as \(clash) on this keyboard layout")
+                                }
+
+                                if !keybinds.isDefaultKeybind(for: command) {
+                                    Button {
+                                        do {
+                                            try keybinds.setKeybind(nil, for: command)
+                                        } catch {
+                                            restoreError = error.localizedDescription
+                                        }
+                                    } label: {
+                                        Image(systemName: "arrow.counterclockwise")
+                                    }
+                                    .glassButtonStyle()
+                                    .controlSize(.small)
+                                    .liquidGlassTooltip("Restore Default")
+                                    .accessibilityLabel("Restore Default for \(keybinds.title(for: command))")
+                                }
+
+                                Button(keybinds.keybind(for: command).displayName) {
+                                    recording = command
+                                }
+                                .glassButtonStyle()
+                                .controlSize(.small)
+                            }
+                        }
+                    }
+
+                    ChromeRowDivider()
+
+                    ChromeRow(
+                        title: "Custom keybinds",
+                        detail: keybinds.hasCustomKeybinds
+                            ? "\(keybinds.customKeybindCount) customized on top of \(keybinds.activePreset.title)"
+                            : "Using preset defaults"
+                    ) {
+                        Button("Restore Defaults") {
+                            keybinds.reset()
+                        }
+                        .glassButtonStyle()
+                        .controlSize(.small)
+                        .disabled(!keybinds.hasCustomKeybinds)
+                    }
+                }
+            }
+
+            ChromeSection(title: "Fixed") {
+                ChromeCard {
+                    ForEach(Array(FixedKeyCommand.allCases.enumerated()), id: \.element.id) { index, command in
+                        if index > 0 { ChromeRowDivider() }
+                        fixedRow(keybinds.title(for: command), keybinds.keybind(for: command))
+                    }
+                }
+            }
+
+            ChromeSection(title: "Reserved") {
+                ChromeCard {
+                    ForEach(Array(SystemKeyCommand.allCases.enumerated()), id: \.element.id) { index, command in
+                        if index > 0 { ChromeRowDivider() }
+                        fixedRow(command.title, command.keybind)
+                    }
+                }
+            }
+        }
+        .sheet(item: $recording) {
+            KeybindRecorderView(
+                command: $0,
+                keybinds: keybinds
+            )
+        }
+        .alert(
+            pendingPreset.map { "Switch to the \($0.title) Preset?" } ?? "",
+            isPresented: Binding(get: { pendingPreset != nil }, set: { if !$0 { pendingPreset = nil } }),
+            presenting: pendingPreset
+        ) { preset in
+            Button("Switch", role: .destructive) {
+                try? keybinds.setActivePreset(id: preset.id)
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { _ in
+            Text(keybinds.customKeybindCount == 1
+                 ? "Your custom keybind will be replaced by the preset’s."
+                 : "Your \(keybinds.customKeybindCount) custom keybinds will be replaced by the preset’s.")
+        }
+        .alert(
+            "Can’t Restore the Default Keybind",
+            isPresented: Binding(get: { restoreError != nil }, set: { if !$0 { restoreError = nil } }),
+            presenting: restoreError
+        ) { _ in
+            Button("OK") {}
+        } message: { message in
+            Text("\(message) Change that command’s keybind first.")
+        }
+    }
+
+    private func fixedRow(_ title: String, _ keybind: Keybind) -> some View {
+        ChromeRow(title: title) {
+            Text(verbatim: keybind.displayName)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(Chrome.secondaryText)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 3)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(Chrome.overlay(0.06))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .strokeBorder(Chrome.overlay(0.1), lineWidth: 0.5)
+                )
+        }
+    }
+}
+
+private struct KeybindRecorderView: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var eventMonitor: Any?
+    @State private var errorMessage: String?
+    /// The sheet's window. Only keys typed there are recorded; the project windows stay
+    /// usable while the sheet is open.
+    @State private var window: NSWindow?
+
+    let command: ConfigKeyCommand
+    let keybinds: KeybindSettings
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Record Keybind")
+                .font(.headline)
+
+            Text("Press a key combination for “\(keybinds.title(for: command))”, or Esc to cancel.")
+                .foregroundStyle(.secondary)
+
+            if let errorMessage {
+                Text(errorMessage)
+                    .font(.callout)
+                    .foregroundStyle(.red)
+            }
+
+            HStack {
+                Spacer()
+                Button("Cancel") {
+                    dismiss()
+                }
+                .glassButtonStyle()
+            }
+        }
+        .padding(20)
+        .frame(width: 360)
+        .background(WindowReader { newWindow in
+            window = newWindow
+            if let newWindow { keybinds.recorderWindow = newWindow }
+        })
+        .onAppear(perform: startEventMonitor)
+        .onDisappear(perform: stopEventMonitor)
+    }
+
+    private func startEventMonitor() {
+        guard eventMonitor == nil else { return }
+        eventMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) {
+            record($0)
+        }
+    }
+
+    private func stopEventMonitor() {
+        if let eventMonitor {
+            NSEvent.removeMonitor(eventMonitor)
+        }
+        eventMonitor = nil
+        if keybinds.isRecorderWindow(window) { keybinds.recorderWindow = nil }
+    }
+
+    private func record(_ event: NSEvent) -> NSEvent? {
+        guard let window, event.window === window else { return event }
+        let flags = event.modifierFlags.intersection([.command, .shift, .option, .control])
+        if flags.isEmpty, event.keyCode == 53 { // Esc
+            dismiss()
+            return nil
+        }
+        guard let keybind = Keybind(event: event) else {
+            errorMessage = "Keybind must contain ⌘, ⌥ or ⌃, and a valid key."
+            return nil
+        }
+
+        do {
+            try keybinds.setKeybind(keybind, for: command)
+            dismiss()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+
+        // Prevent the captured shortcut from invoking
+        // a menu command while recording.
+        return nil
+    }
+}
+
+/// Reports the window its view is in, and nil when the view leaves it.
+private struct WindowReader: NSViewRepresentable {
+    let onChange: (NSWindow?) -> Void
+
+    func makeNSView(context: Context) -> ReaderView {
+        ReaderView(onChange: onChange)
+    }
+
+    func updateNSView(_ nsView: ReaderView, context: Context) {}
+
+    final class ReaderView: NSView {
+        let onChange: (NSWindow?) -> Void
+
+        init(onChange: @escaping (NSWindow?) -> Void) {
+            self.onChange = onChange
+            super.init(frame: .zero)
+        }
+
+        @available(*, unavailable)
+        required init?(coder: NSCoder) {
+            fatalError("init(coder:) has not been implemented")
+        }
+
+        /// A turn later: this can be reached during a SwiftUI update, where changing
+        /// the recorder's state isn't allowed.
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            let window = self.window
+            DispatchQueue.main.async { [onChange] in onChange(window) }
+        }
+    }
+}
 

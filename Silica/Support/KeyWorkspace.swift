@@ -15,13 +15,18 @@ final class KeyWorkspace: ObservableObject {
     private var keyMonitor: Any?
     private var pendingChord: String?
     private var chordTimestamp: TimeInterval = 0
+    private static let nextTab = Keybind(key: "]", modifiers: [.shift, .command])!
+    private static let previousTab = Keybind(key: "[", modifiers: [.shift, .command])!
 
-    /// ⇧⌘ shortcuts for the key workspace, handled here as well as in the menus
-    /// because menu items bound to ⇧⌘ + a letter didn't reliably win over the plain
-    /// ⌘ + letter items (⇧⌘V lost to Paste, ⇧⌘F to Find).
+    /// Shortcuts for the key workspace, handled here as well as in the menus because
+    /// menu items bound to ⇧⌘ + a letter didn't reliably win over the plain ⌘ + letter
+    /// items (⇧⌘V lost to Paste, ⇧⌘F to Find). Each one follows its command's keybind,
+    /// so a keybind changed in Settings moves it here too.
     func installKeyboardShortcuts() {
         guard keyMonitor == nil else { return }
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            let keybinds = KeybindSettings.shared
+            guard !keybinds.isRecorderWindow(event.window) else { return event }
             let flags = event.modifierFlags.intersection([.command, .shift, .option, .control])
 
             // Chord handling: ⌘K then W (or ⌘W) closes all saved tabs
@@ -78,30 +83,6 @@ final class KeyWorkspace: ObservableObject {
                     empty.hideSettings()
                     return nil
                 }
-            }
-            // ⌘, to toggle integrated Settings in active workspace or empty window
-            if flags == .command, event.charactersIgnoringModifiers == "," {
-                if let workspace = self?.current {
-                    workspace.toggleSettings()
-                    return nil
-                }
-                if let empty = KeyEmptyWindow.shared.current {
-                    empty.toggleSettings()
-                    return nil
-                }
-            }
-            // ⌃⌘S to toggle blank sidebar in active empty window
-            if flags == [.control, .command], event.charactersIgnoringModifiers?.lowercased() == "s",
-               let empty = KeyEmptyWindow.shared.current, self?.current == nil {
-                DispatchQueue.main.async {
-                    empty.toggleSidebar()
-                }
-                return nil
-            }
-            // ⌃⇧G to toggle Source Control sidebar
-            if flags == [.control, .shift], event.charactersIgnoringModifiers?.lowercased() == "g", let workspace = self?.current {
-                workspace.toggleSourceControl()
-                return nil
             }
             // ⌘⌫ (Move to Trash) and ⌘⌥⌫ (Delete Immediately) for selected item(s) in file tree
             if (event.keyCode == 51 || event.keyCode == 117),
@@ -160,37 +141,91 @@ final class KeyWorkspace: ObservableObject {
                     }
                 }
             }
+
+            // Not while a sheet or alert is up.
+            guard event.window?.attachedSheet == nil, NSApp.modalWindow == nil,
+                  let pressed = Keybind(event: event) else { return event }
+
+            // Settings (⌘,) toggles integrated Settings in active workspace or empty window.
+            if keybinds.isKeybind(pressed, of: FixedKeyCommand.settings) {
+                if let workspace = self?.current {
+                    workspace.toggleSettings()
+                    return nil
+                }
+                if let empty = KeyEmptyWindow.shared.current {
+                    empty.toggleSettings()
+                    return nil
+                }
+            }
+
             // ⇧⌘N opens a new empty workspace window regardless of which window or view is focused.
-            if flags == [.command, .shift],
-               event.window?.attachedSheet == nil, NSApp.modalWindow == nil,
-               event.charactersIgnoringModifiers?.lowercased() == "n",
+            if keybinds.isKeybind(pressed, of: FixedKeyCommand.newWindow),
                let openWindow = ExternalOpener.shared.openWindow {
                 DispatchQueue.main.async {
                     ProjectOpener(openWindow: openWindow).openNewEmptyWindow()
                 }
                 return nil
             }
-            guard flags == [.command, .shift], let workspace = self?.current,
-                  // Not while a sheet or alert is up.
-                  event.window?.attachedSheet == nil, NSApp.modalWindow == nil,
-                  let key = event.charactersIgnoringModifiers?.lowercased() else { return event }
-            switch key {
-            case "v":
-                guard let buffer = workspace.activeBuffer, buffer.previewFormat != nil else { return event }
-                buffer.togglePreview()
-            case "f":
+
+            // Toggle blank sidebar in active empty window.
+            if self?.current == nil, let empty = KeyEmptyWindow.shared.current,
+               keybinds.isKeybind(pressed, of: ConfigKeyCommand.toggleSidebar) {
+                DispatchQueue.main.async {
+                    empty.toggleSidebar()
+                }
+                return nil
+            }
+
+            guard let workspace = self?.current else { return event }
+            // In the terminal, a keybind without ⌘ goes to the shell; see ConfigKeyCommand.
+            let terminalHasFocus = workspace.terminal?.isFocused == true
+            func runs(_ command: ConfigKeyCommand) -> Bool {
+                keybinds.isKeybind(pressed, of: command)
+                    && !(terminalHasFocus && command.leavesToShell(pressed))
+            }
+            switch pressed {
+            case _ where runs(.togglePreview):
+                guard workspace.activeBuffer?.previewFormat != nil else { return event }
+                workspace.togglePreview()
+            case _ where runs(.findInProject):
                 workspace.showSearch()
-            case "e":
+            case _ where runs(.sourceControl):
+                workspace.toggleSourceControl()
+            case _ where keybinds.isKeybind(pressed, of: FixedKeyCommand.explorer):
                 workspace.showExplorer()
-            case "s":
+            case _ where keybinds.isKeybind(pressed, of: FixedKeyCommand.saveAs):
                 guard workspace.activeBuffer?.textController != nil else { return event }
                 workspace.saveActiveAs()
-            case "w":
+            case _ where keybinds.isKeybind(pressed, of: FixedKeyCommand.closeWindow):
                 event.window?.performClose(nil)
-            // The other usual pair for stepping through tabs, next to ⌃Tab in the menu.
-            case "}", "]":
+            // Here as well as in the menu, for keybinds such as ⇧⌘]: the menu item could
+            // lose ⇧⌘] to Indent's ⌘].
+            case _ where runs(.selectNextTab):
+                guard workspace.canSelectOtherTab else { return event }
                 workspace.selectTab(offsetBy: 1)
-            case "{", "[":
+            case _ where runs(.selectPreviousTab):
+                guard workspace.canSelectOtherTab else { return event }
+                workspace.selectTab(offsetBy: -1)
+            // The panes' commands, for keybinds such as ⇧⌘D: the menu item could lose
+            // it to Split Right's ⌘D.
+            case _ where runs(.splitRight):
+                workspace.splitPane(.horizontal)
+            case _ where runs(.splitDown):
+                workspace.splitPane(.vertical)
+            case _ where runs(.focusNextPane):
+                guard workspace.layout.isSplit else { return event }
+                workspace.focusPane(offsetBy: 1)
+            case _ where runs(.focusPreviousPane):
+                guard workspace.layout.isSplit else { return event }
+                workspace.focusPane(offsetBy: -1)
+            case _ where runs(.closePane):
+                guard workspace.layout.isSplit else { return event }
+                workspace.closePane()
+            // The other usual pair for stepping through tabs, next to the menu's keybind,
+            // unless a command uses it.
+            case _ where keybinds.isSameKeystroke(pressed, Self.nextTab) && !keybinds.isBound(pressed):
+                workspace.selectTab(offsetBy: 1)
+            case _ where keybinds.isSameKeystroke(pressed, Self.previousTab) && !keybinds.isBound(pressed):
                 workspace.selectTab(offsetBy: -1)
             default:
                 return event

@@ -1,24 +1,56 @@
 import AppKit
+import CoreText
 import SwiftUI
 
 /// Owns the NSTextView for one buffer. Kept alive per tab so undo history,
-/// selection and scroll position survive switching tabs.
+/// selection and scroll position survive switching tabs. A file open in several
+/// panes has one of these for each, all on the same text: an edit in one shows in
+/// the others, and they share one undo history.
 final class TextController: NSObject, NSTextViewDelegate {
     /// What goes in the editor card: the scroll view, with the minimap beside it.
     let view: EditorContainerView
     let scrollView: NSScrollView
     let textView: EditorTextView
     weak var buffer: EditorBuffer?
-    private var highlighter: SyntaxHighlighter?
+    /// What the editors on one text have between them.
+    private let shared: SharedText
+    /// The editor the file was opened with, which the others were made from.
+    private let isFirst: Bool
     private var lineNumbers: LineNumberRulerView?
     private var minimap: MinimapView!
-    private var gitDiffTask: Task<Void, Never>?
+
+    private final class SharedText {
+        /// One history for the text, whichever editor an edit was made in. Without
+        /// it each text view would use its window's, which every file there shares.
+        let undoManager: UndoManager = {
+            let manager = UndoManager()
+            manager.levelsOfUndo = 200
+            return manager
+        }()
+        /// Colors the text, which all the editors show.
+        var highlighter: SyntaxHighlighter?
+        let editors = NSHashTable<TextController>.weakObjects()
+        var gitDiffTask: Task<Void, Never>?
+        var currentHunks: [GitHunk] = []
+    }
 
     deinit {
-        gitDiffTask?.cancel()
         NotificationCenter.default.removeObserver(self)
+        let tv = textView
+        let sharedRef = shared
+        let wasFirst = isFirst
+        let ownerID = ObjectIdentifier(view)
         Task { @MainActor in
-            GitInlineDiffZoneController.shared.close()
+            if !wasFirst {
+                if let lm = tv.textLayoutManager {
+                    tv.textContentStorage?.removeTextLayoutManager(lm)
+                }
+                sharedRef.undoManager.removeAllActions(withTarget: tv)
+            } else {
+                sharedRef.gitDiffTask?.cancel()
+                sharedRef.gitDiffTask = nil
+            }
+            GitInlineDiffZoneController.shared.close(ifOwnerID: ownerID)
         }
     }
 
@@ -27,9 +59,57 @@ final class TextController: NSObject, NSTextViewDelegate {
         // and the gutter and indent guides draw through TextKit 2.
         scrollView = EditorScrollView()
         textView = EditorTextView(usingTextLayoutManager: true)
+        textView.textLayoutManager?.delegate = LongLineLayout.shared
         view = EditorContainerView(scrollView: scrollView)
+        shared = SharedText()
+        isFirst = true
         super.init()
 
+        configureViews()
+        textView.textColor = .labelColor
+        textView.string = text
+        textView.language = language
+        textView.lineEnding = Self.lineEnding(of: text)
+        applyParagraphStyle(for: textView.font!)
+        textView.setSelectedRange(NSRange(location: 0, length: 0))
+        finishSetup()
+
+        if let language {
+            setHighlighter(for: language)
+        }
+    }
+
+    /// Another editor on the text of `source`, for a second pane showing the file.
+    /// It starts where `source` is: same selection, same lines at the top.
+    init(sharing source: TextController) {
+        scrollView = EditorScrollView()
+        // A second layout of the same content, which is how TextKit 2 shows one
+        // text in two views.
+        let layoutManager = NSTextLayoutManager()
+        layoutManager.delegate = LongLineLayout.shared
+        let container = NSTextContainer(size: NSSize(width: 0, height: CGFloat.greatestFiniteMagnitude))
+        layoutManager.textContainer = container
+        source.textView.textContentStorage?.addTextLayoutManager(layoutManager)
+        textView = EditorTextView(frame: .zero, textContainer: container)
+        view = EditorContainerView(scrollView: scrollView)
+        shared = source.shared
+        isFirst = false
+        buffer = source.buffer
+        super.init()
+
+        // The text has its colors already: setting the view's text color would
+        // paint over them in every editor.
+        configureViews()
+        textView.language = source.textView.language
+        textView.lineEnding = source.textView.lineEnding
+        textView.typingAttributes[.paragraphStyle] = source.textView.defaultParagraphStyle
+        textView.defaultParagraphStyle = source.textView.defaultParagraphStyle
+        finishSetup()
+        adoptPosition(of: source)
+    }
+
+    /// The view settings every editor has, before it has its text.
+    private func configureViews() {
         let contentSize = scrollView.contentSize
         textView.frame = NSRect(origin: .zero, size: contentSize)
         textView.minSize = .zero
@@ -57,18 +137,27 @@ final class TextController: NSObject, NSTextViewDelegate {
         textView.isAutomaticLinkDetectionEnabled = false
         textView.isAutomaticDataDetectionEnabled = false
         textView.smartInsertDeleteEnabled = false
-        let fontSize = EditorSettings.shared.fontSize
-        textView.font = Self.font(ofSize: fontSize)
-        textView.textColor = .labelColor
+        let font = Self.font(ofSize: EditorSettings.shared.fontSize)
+        if isFirst {
+            textView.font = font
+        } else {
+            // The text has the font already; what's typed here takes it too.
+            textView.typingAttributes[.font] = font
+        }
         textView.textContainerInset = NSSize(width: 8, height: 12)
+        textView.insertionPointColor = SyntaxTheme.cursor
+    }
 
-        textView.string = text
-        textView.language = language
-        textView.lineEnding = Self.lineEnding(of: text)
-        applyParagraphStyle(for: textView.font!)
-        textView.setSelectedRange(NSRange(location: 0, length: 0))
+    /// The gutter, the minimap and what the editor listens for, once it has its text.
+    private func finishSetup() {
+        shared.editors.add(self)
         textView.delegate = self
+        textView.isCovered = { [weak view] point in
+            guard let view else { return false }
+            return view.arrowCursorRect.contains(view.convert(point, from: nil))
+        }
 
+        let fontSize = EditorSettings.shared.fontSize
         let ruler = LineNumberRulerView(textView: textView, scrollView: scrollView, editorFontSize: fontSize)
         ruler.onDiffMarkerClicked = { [weak self] line, rect in
             guard let self else { return }
@@ -83,10 +172,6 @@ final class TextController: NSObject, NSTextViewDelegate {
         view.minimap = minimap
         view.showsMinimap = EditorSettings.shared.showsMinimap
 
-        if let language {
-            highlighter = SyntaxHighlighter(textView: textView, language: language)
-            highlighter?.highlightNow()
-        }
         applyWrapping()
 
         NotificationCenter.default.addObserver(
@@ -110,6 +195,29 @@ final class TextController: NSObject, NSTextViewDelegate {
             self, selector: #selector(updateGutterMask),
             name: NSView.boundsDidChangeNotification, object: scrollView.contentView
         )
+        if let storage = textView.textStorage {
+            // Before the storage fixes attributes, which widens what it reports as
+            // edited to whole paragraphs: here it's still the characters that changed.
+            NotificationCenter.default.addObserver(
+                self, selector: #selector(storageWillProcessEditing),
+                name: NSTextStorage.willProcessEditingNotification, object: storage
+            )
+        }
+    }
+
+    /// Colors the text for `language`, in every editor on it.
+    private func setHighlighter(for language: SyntaxLanguage) {
+        let highlighter = SyntaxHighlighter(textView: textView, language: language)
+        // The text being composed may be in another pane's editor.
+        highlighter.isComposing = { [weak shared] in
+            shared?.editors.allObjects.contains { $0.textView.hasMarkedText() } ?? false
+        }
+        shared.highlighter = highlighter
+        highlighter.highlightNow()
+    }
+
+    func undoManager(for view: NSTextView) -> UndoManager? {
+        shared.undoManager
     }
 
     /// `\r\n` if the file's first line break is one, else `\n` (or `\r` for old Mac files).
@@ -127,12 +235,11 @@ final class TextController: NSObject, NSTextViewDelegate {
     /// Switches highlighting and comment markers, e.g. after a rename changes the extension.
     func setLanguage(_ language: SyntaxLanguage?) {
         guard language != textView.language else { return }
-        textView.language = language
+        for editor in shared.editors.allObjects { editor.textView.language = language }
         if let language {
-            highlighter = SyntaxHighlighter(textView: textView, language: language)
-            highlighter?.highlightNow()
+            setHighlighter(for: language)
         } else {
-            highlighter = nil
+            shared.highlighter = nil
             if let storage = textView.textStorage {
                 storage.addAttribute(.foregroundColor, value: NSColor.labelColor, range: NSRange(location: 0, length: storage.length))
             }
@@ -157,7 +264,7 @@ final class TextController: NSObject, NSTextViewDelegate {
             textView.scroll(NSPoint(x: 0, y: textView.visibleRect.minY))
         } else {
             textView.textContainer?.widthTracksTextView = false
-            textView.textContainer?.containerSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: .greatestFiniteMagnitude)
+            textView.textContainer?.containerSize = NSSize(width: unwrappedWidth, height: .greatestFiniteMagnitude)
             textView.isHorizontallyResizable = true
             textView.autoresizingMask = []
         }
@@ -170,6 +277,21 @@ final class TextController: NSObject, NSTextViewDelegate {
                 textView.scrollRangeToVisible(textView.selectedRange())
             }
         }
+    }
+
+    /// Lines longer than this many columns wrap even with wrapping off. TextKit 2
+    /// works out a row's caret positions across the whole row on each keystroke,
+    /// so a minified file's one-row megabyte took seconds a key; VS Code stops
+    /// rendering lines at the same length.
+    static let maxUnwrappedColumns = 10_000
+
+    /// The text container's width with wrapping off: wide enough for
+    /// `maxUnwrappedColumns` columns of the editor font.
+    private var unwrappedWidth: CGFloat {
+        let font = textView.font ?? Self.font(ofSize: EditorSettings.shared.fontSize)
+        let column = (" " as NSString).size(withAttributes: [.font: font]).width
+        let padding = 2 * (textView.textContainer?.lineFragmentPadding ?? 0)
+        return (CGFloat(Self.maxUnwrappedColumns) * column + padding).rounded(.up)
     }
 
     /// The line-number gutter floats over the left edge of the scrolling area, so text
@@ -185,6 +307,14 @@ final class TextController: NSObject, NSTextViewDelegate {
     private var pendingTopLine: Int?
     /// The top line when the view last left the screen (another tab was shown).
     private var lastTopLine: Int?
+
+    /// Starts where another editor on the text is: its selection, and its lines at
+    /// the top once this one is shown.
+    func adoptPosition(of other: TextController) {
+        guard other !== self else { return }
+        textView.setSelectedRange(other.textView.selectedRange())
+        pendingTopLine = other.savedTopLine
+    }
 
     /// Puts back a saved cursor and scroll position; the scroll waits until the view
     /// is shown.
@@ -207,6 +337,7 @@ final class TextController: NSObject, NSTextViewDelegate {
     /// Called just before another tab's editor replaces this one.
     func willDisappear() {
         lastTopLine = topVisibleLine()
+        GitInlineDiffZoneController.shared.close(ifOwnedBy: view)
     }
 
     /// The top line to save, whether or not the editor is on screen.
@@ -312,7 +443,8 @@ final class TextController: NSObject, NSTextViewDelegate {
     }
 
     func updateStatus() {
-        guard let buffer, let lineNumbers else { return }
+        // The status bar shows the editor of the pane in use.
+        guard let buffer, let lineNumbers, buffer.textController === self else { return }
         let selection = textView.selectedRange()
         let status = EditorBuffer.CursorStatus(
             line: lineNumbers.lineNumber(at: selection.location),
@@ -328,11 +460,20 @@ final class TextController: NSObject, NSTextViewDelegate {
         EditorSettings.shared.editorFont(ofSize: size)
     }
 
+    private static let lineHeightMultiple: CGFloat = 1.15
+
+    /// How tall a line of text in `font` is in the editor, for views that show
+    /// code beside it.
+    static func lineHeight(of font: NSFont) -> CGFloat {
+        let ctFont = font as CTFont
+        return ceil(CTFontGetAscent(ctFont) + CTFontGetDescent(ctFont) + CTFontGetLeading(ctFont)) * lineHeightMultiple
+    }
+
     /// Line spacing, plus tab stops every `EditorTextView.tabWidth` columns of the
     /// monospaced font, so tabs line up with space indentation and the indent guides.
     private func applyParagraphStyle(for font: NSFont) {
         let paragraph = NSMutableParagraphStyle()
-        paragraph.lineHeightMultiple = 1.15
+        paragraph.lineHeightMultiple = Self.lineHeightMultiple
         paragraph.tabStops = []
         paragraph.defaultTabInterval = (" " as NSString).size(withAttributes: [.font: font]).width
             * CGFloat(EditorTextView.tabWidth)
@@ -352,18 +493,24 @@ final class TextController: NSObject, NSTextViewDelegate {
         textView.typingAttributes[.font] = font
         applyParagraphStyle(for: font)
         lineNumbers?.setEditorFontSize(size)
+        // The column limit with wrapping off is in the font's widths.
+        if !EditorSettings.shared.wrapsLines {
+            textView.textContainer?.containerSize.width = unwrappedWidth
+        }
         textView.needsDisplay = true
     }
 
     /// Font family, tab width, line numbers or indent guides changed in Settings.
     @objc private func syntaxThemeDidChange() {
-        highlighter?.highlightNow()
+        // Once for the text, not once for each editor on it.
+        if isFirst { shared.highlighter?.highlightNow() }
     }
 
     @objc private func settingsDidChange() {
         let settings = EditorSettings.shared
         fontSizeDidChange()
         textView.showsIndentGuides = settings.showsIndentGuides
+        textView.showsInvisibles = settings.showsInvisibles
         // A new tab width changes the width of tab indentation.
         textView.redetectIndentation()
         if scrollView.rulersVisible != settings.showsLineNumbers {
@@ -382,16 +529,70 @@ final class TextController: NSObject, NSTextViewDelegate {
     }
 
     func textDidChange(_ notification: Notification) {
-        highlighter?.textDidChange()
-        lineNumbers?.textDidChange()
+        isMakingEdit = false
+        shared.highlighter?.textDidChange()
+        // The file's other editors have the new text too.
+        for editor in shared.editors.allObjects {
+            editor.lineNumbers?.textDidChange()
+            if editor !== self { editor.textView.needsDisplay = true }
+        }
         scheduleGitDiffUpdate()
+        buffer?.textRevision &+= 1
         if !isReplacingText {
             if buffer?.isDirty == false {
                 buffer?.isDirty = true
             }
             buffer?.scheduleAutoSave()
         }
+        buffer?.textDidChange()
         scheduleStatusUpdate()
+    }
+
+    // MARK: Edits made in another editor
+
+    /// Whether the edit being made to the text is this editor's own.
+    private var isMakingEdit = false
+    /// Where the selection goes once an edit made elsewhere is through.
+    private var movedSelection: NSRange?
+
+    func textView(_ textView: NSTextView, shouldChangeTextInRanges affectedRanges: [NSValue], replacementStrings: [String]?) -> Bool {
+        isMakingEdit = true
+        // An edit is over within the event that makes it, whether or not it got as
+        // far as `textDidChange`.
+        DispatchQueue.main.async { [weak self] in self?.isMakingEdit = false }
+        return true
+    }
+
+    /// The text changed under this editor: another pane's editor made the edit. The
+    /// selection here stays on the text it was on, moving with what was put in or
+    /// taken out before it.
+    @objc private func storageWillProcessEditing(_ notification: Notification) {
+        guard !isMakingEdit, let storage = notification.object as? NSTextStorage,
+              storage.editedMask.contains(.editedCharacters) else { return }
+        // Its carets would be on the wrong text.
+        textView.removeExtraCarets()
+        let edited = storage.editedRange
+        let before = NSRange(location: edited.location, length: edited.length - storage.changeInLength)
+        func moved(_ position: Int) -> Int {
+            if position <= before.location { return position }
+            if position >= NSMaxRange(before) { return position + storage.changeInLength }
+            return NSMaxRange(edited)
+        }
+        let selection = movedSelection ?? textView.selectedRange()
+        let start = moved(selection.location)
+        let end = moved(NSMaxRange(selection))
+        let isFirstEdit = movedSelection == nil
+        movedSelection = NSRange(location: start, length: max(end - start, 0))
+        guard isFirstEdit else { return }
+        // After the edit, which the text view isn't ready to be asked about yet.
+        DispatchQueue.main.async { [weak self] in
+            guard let self, let selection = self.movedSelection else { return }
+            self.movedSelection = nil
+            let length = (self.textView.string as NSString).length
+            let location = min(selection.location, length)
+            let range = NSRange(location: location, length: min(selection.length, length - location))
+            if self.textView.selectedRange() != range { self.textView.setSelectedRange(range) }
+        }
     }
 
     private var isReplacingText = false
@@ -418,7 +619,7 @@ final class TextController: NSObject, NSTextViewDelegate {
 
         isReplacingText = true
         defer { isReplacingText = false }
-        textView.redetectIndentation()
+        for editor in self.shared.editors.allObjects { editor.textView.redetectIndentation() }
         if textView.shouldChangeText(in: range, replacementString: replacement) {
             textView.replaceCharacters(in: range, with: replacement)
             textView.didChangeText()
@@ -478,26 +679,40 @@ final class TextController: NSObject, NSTextViewDelegate {
     // MARK: - Git Diff Gutter Markers
 
     func scheduleGitDiffUpdate(delay: Duration = .milliseconds(250)) {
-        gitDiffTask?.cancel()
-        gitDiffTask = Task { @MainActor [weak self] in
+        shared.gitDiffTask?.cancel()
+        let sharedRef = shared
+        sharedRef.gitDiffTask = Task { @MainActor [weak self, weak sharedRef] in
             if delay > .zero {
-                try? await Task.sleep(for: delay)
+                do {
+                    try await Task.sleep(for: delay)
+                } catch {
+                    return
+                }
             }
-            guard let self, !Task.isCancelled else { return }
+            guard let self, let sharedRef, !Task.isCancelled else { return }
             guard let buffer = self.buffer, !buffer.isUntitled, let projectURL = buffer.projectURL else {
-                self.lineNumbers?.updateGitDiff(markers: [:])
+                sharedRef.currentHunks = []
+                for editor in sharedRef.editors.allObjects {
+                    editor.lineNumbers?.updateGitDiff(markers: [:])
+                }
                 return
             }
             let fileURL = buffer.url
-            let markers = await self.computeGitDiff(fileURL: fileURL, in: projectURL)
+            let result = await self.computeGitDiff(fileURL: fileURL, in: projectURL)
             guard !Task.isCancelled else { return }
-            self.lineNumbers?.updateGitDiff(markers: markers)
+            sharedRef.currentHunks = result.hunks
+            for editor in sharedRef.editors.allObjects {
+                editor.lineNumbers?.updateGitDiff(markers: result.markers)
+            }
         }
     }
 
-    private(set) var currentHunks: [GitHunk] = []
+    var currentHunks: [GitHunk] { shared.currentHunks }
 
-    private func computeGitDiff(fileURL: URL, in projectURL: URL) async -> [Int: LineNumberRulerView.LineDiffKind] {
+    private func computeGitDiff(
+        fileURL: URL,
+        in projectURL: URL
+    ) async -> (markers: [Int: LineNumberRulerView.LineDiffKind], hunks: [GitHunk]) {
         let relativePath: String
         let projectPath = projectURL.standardizedFileURL.path(percentEncoded: false)
         let filePath = fileURL.standardizedFileURL.path(percentEncoded: false)
@@ -511,15 +726,13 @@ final class TextController: NSObject, NSTextViewDelegate {
         }
 
         let res = await GitRunner.shared.run(arguments: ["diff", "-U0", "HEAD", "--", relativePath], in: projectURL)
+        guard !Task.isCancelled else { return ([:], []) }
         if !res.stdout.isEmpty {
-            let parsed = Self.parseDiffOutput(res.stdout)
-            await MainActor.run {
-                self.currentHunks = parsed.hunks
-            }
-            return parsed.markers
+            return Self.parseDiffOutput(res.stdout)
         }
 
         let statusRes = await GitRunner.shared.run(arguments: ["status", "--porcelain", "--", relativePath], in: projectURL)
+        guard !Task.isCancelled else { return ([:], []) }
         if statusRes.stdout.trimmingCharacters(in: .whitespaces).hasPrefix("??") {
             let count = min(self.lineNumbers?.lineCount ?? 1, 3000)
             var markers: [Int: LineNumberRulerView.LineDiffKind] = [:]
@@ -527,18 +740,13 @@ final class TextController: NSObject, NSTextViewDelegate {
                 markers[i] = .added
             }
             let lines = (self.textView.string as NSString).components(separatedBy: "\n")
-            await MainActor.run {
-                self.currentHunks = [
-                    GitHunk(oldStart: 1, oldLength: 0, newStart: 1, newLength: count, oldLines: [], newLines: lines)
-                ]
-            }
-            return markers
+            let hunks = [
+                GitHunk(oldStart: 1, oldLength: 0, newStart: 1, newLength: count, oldLines: [], newLines: lines)
+            ]
+            return (markers, hunks)
         }
 
-        await MainActor.run {
-            self.currentHunks = []
-        }
-        return [:]
+        return ([:], [])
     }
 
     private static func parseDiffOutput(_ output: String) -> (markers: [Int: LineNumberRulerView.LineDiffKind], hunks: [GitHunk]) {
@@ -760,29 +968,70 @@ final class TextController: NSObject, NSTextViewDelegate {
 /// Hosts whichever buffer's scroll view is active.
 struct TextViewHost: NSViewRepresentable {
     let controller: TextController
+    /// Whether the editor takes the keyboard when it's put in the card. Not in a
+    /// pane that isn't the focused one: its tabs change without the cursor leaving
+    /// the pane being typed in.
+    var takesFocus = true
+    /// Whether this card is still the one showing the editor. A pane on its way
+    /// out can be updated once more with the editor it had, after the pane that
+    /// took the tab over has it: it mustn't take the view back.
+    var isCurrent: () -> Bool = { true }
+    /// Where something floats over the text (the status bar), in the card's own
+    /// space: the pointer stays an arrow there, as over any button.
+    var arrowCursorRect = CGRect.zero
 
     func makeNSView(context: Context) -> HostView {
         HostView()
     }
 
     func updateNSView(_ nsView: HostView, context: Context) {
-        nsView.show(controller)
+        guard isCurrent() else { return }
+        nsView.show(controller, takesFocus: takesFocus)
+        controller.view.arrowCursorRect = arrowCursorRect
     }
 
     final class HostView: NSView {
         private weak var current: TextController?
 
-        func show(_ controller: TextController) {
-            guard current !== controller else { return }
-            current?.willDisappear()
-            current?.view.removeFromSuperview()
+        func show(_ controller: TextController, takesFocus: Bool) {
+            // A tab moved to another pane takes its view along, and brings it back
+            // if it returns: the view being elsewhere means it has to be put here.
+            guard current !== controller || controller.view.superview !== self else { return }
+            // Only a view that's still here is this host's to take out.
+            if let current, current !== controller, current.view.superview === self {
+                current.willDisappear()
+                current.view.removeFromSuperview()
+            }
             let editorView = controller.view
             editorView.frame = bounds
             editorView.autoresizingMask = [.width, .height]
             addSubview(editorView)
             current = controller
-            DispatchQueue.main.async {
+            DispatchQueue.main.async { [weak self] in
+                if takesFocus { self?.focus(controller) }
                 controller.didAppear()
+            }
+        }
+
+        /// The editor that takes the keyboard once this view is in a window: a new
+        /// pane's host is asked to show its editor before it gets there.
+        private weak var awaitingFocus: TextController?
+
+        private func focus(_ controller: TextController) {
+            if let window {
+                window.makeFirstResponder(controller.textView)
+            } else {
+                awaitingFocus = controller
+            }
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            guard let window, let controller = awaitingFocus else { return }
+            awaitingFocus = nil
+            // Only if it's still the editor this host shows.
+            if controller === current, controller.view.superview === self {
+                window.makeFirstResponder(controller.textView)
             }
         }
     }
@@ -833,6 +1082,10 @@ final class EditorContainerView: NSView {
     var showsMinimap = true {
         didSet { needsLayout = true }
     }
+
+    /// Where a SwiftUI view floats over the text, from the top left of this view.
+    /// The text view under it would otherwise show its I-beam there.
+    var arrowCursorRect = CGRect.zero
 
     init(scrollView: NSScrollView) {
         self.scrollView = scrollView
