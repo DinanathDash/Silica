@@ -8,6 +8,7 @@ struct ChangeTreeNode: Identifiable {
     let isDirectory: Bool
     let file: GitFileItem?
     let children: [ChangeTreeNode]
+    let fileCount: Int
 
     var allFiles: [GitFileItem] {
         if let file { return [file] }
@@ -33,7 +34,6 @@ struct SourceControlChangesView: View {
 
     @State private var searchQuery = ""
     @State private var collapsedNodes: Set<String> = []
-    @State private var hoveredNodeID: String? = nil
 
     private var displayedStagedFiles: [GitFileItem] {
         let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -289,32 +289,128 @@ struct SourceControlChangesView: View {
     @ViewBuilder
     private func changeRow(for row: FlatChangeRow) -> some View {
         if row.node.isDirectory {
-            folderRow(node: row.node, depth: row.depth, isStaged: row.isStaged)
-        } else if let file = row.node.file {
-            fileRow(file: file, depth: row.depth)
-        }
-    }
-
-    private func folderRow(node: ChangeTreeNode, depth: Int, isStaged: Bool) -> some View {
-        let key = nodeKey(for: node, isStaged: isStaged)
-        let isCollapsed = collapsedNodes.contains(key)
-        let isHovered = hoveredNodeID == key
-        let folderURL = workspace.rootURL.appending(path: node.relativePath)
-
-        return HStack(spacing: 5) {
-            if depth > 0 {
-                Spacer().frame(width: CGFloat(depth * 12))
-            }
-
-            Button {
+            let key = nodeKey(for: row.node, isStaged: row.isStaged)
+            let isCollapsed = collapsedNodes.contains(key)
+            FolderChangeRow(
+                workspace: workspace,
+                model: model,
+                node: row.node,
+                depth: row.depth,
+                isStaged: row.isStaged,
+                isCollapsed: isCollapsed
+            ) {
                 withAnimation(.snappy(duration: 0.15)) {
-                    if isCollapsed {
+                    if collapsedNodes.contains(key) {
                         collapsedNodes.remove(key)
                     } else {
                         collapsedNodes.insert(key)
                     }
                 }
-            } label: {
+            }
+        } else if let file = row.node.file {
+            FileChangeRow(
+                workspace: workspace,
+                model: model,
+                file: file,
+                depth: row.depth
+            )
+        }
+    }
+
+    // MARK: - Tree Construction
+
+    private func buildChangeTree(from files: [GitFileItem]) -> [ChangeTreeNode] {
+        class MutableNode {
+            let name: String
+            let relativePath: String
+            let isDirectory: Bool
+            var file: GitFileItem?
+            var childrenMap: [String: MutableNode] = [:]
+
+            init(name: String, relativePath: String, isDirectory: Bool, file: GitFileItem? = nil) {
+                self.name = name
+                self.relativePath = relativePath
+                self.isDirectory = isDirectory
+                self.file = file
+            }
+
+            func toImmutable() -> ChangeTreeNode {
+                let sortedChildren = childrenMap.values.map { $0.toImmutable() }.sorted { a, b in
+                    if a.isDirectory != b.isDirectory {
+                        return a.isDirectory && !b.isDirectory
+                    }
+                    return a.name.localizedStandardCompare(b.name) == .orderedAscending
+                }
+                let count = (file != nil ? 1 : 0) + sortedChildren.reduce(0) { $0 + $1.fileCount }
+                return ChangeTreeNode(
+                    id: relativePath,
+                    name: name,
+                    relativePath: relativePath,
+                    isDirectory: isDirectory,
+                    file: file,
+                    children: sortedChildren,
+                    fileCount: count
+                )
+            }
+        }
+
+        let root = MutableNode(name: "", relativePath: "", isDirectory: true)
+
+        for item in files {
+            let components = item.relativePath.split(separator: "/").map(String.init)
+            var current = root
+            var currentPath = ""
+            for (index, comp) in components.enumerated() {
+                currentPath = currentPath.isEmpty ? comp : "\(currentPath)/\(comp)"
+                let isLast = index == components.count - 1
+                if let existing = current.childrenMap[comp] {
+                    if isLast {
+                        existing.file = item
+                    }
+                    current = existing
+                } else {
+                    let newNode = MutableNode(
+                        name: comp,
+                        relativePath: currentPath,
+                        isDirectory: !isLast,
+                        file: isLast ? item : nil
+                    )
+                    current.childrenMap[comp] = newNode
+                    current = newNode
+                }
+            }
+        }
+
+        return root.childrenMap.values.map { $0.toImmutable() }.sorted { a, b in
+            if a.isDirectory != b.isDirectory {
+                return a.isDirectory && !b.isDirectory
+            }
+            return a.name.localizedStandardCompare(b.name) == .orderedAscending
+        }
+    }
+}
+
+private struct FolderChangeRow: View {
+    let workspace: WorkspaceModel
+    let model: SourceControlModel
+    let node: ChangeTreeNode
+    let depth: Int
+    let isStaged: Bool
+    let isCollapsed: Bool
+    let toggleCollapsed: () -> Void
+
+    private var settings: EditorSettings { .shared }
+    @State private var isHovered = false
+
+    var body: some View {
+        let folderURL = workspace.rootURL.appending(path: node.relativePath)
+
+        HStack(spacing: 5) {
+            if depth > 0 {
+                Spacer().frame(width: CGFloat(depth * 12))
+            }
+
+            Button(action: toggleCollapsed) {
                 Image(systemName: "chevron.right")
                     .font(.system(size: 8, weight: .bold))
                     .foregroundStyle(.secondary)
@@ -360,7 +456,7 @@ struct SourceControlChangesView: View {
                 }
             }
 
-            Text("\(node.allFiles.count)")
+            Text("\(node.fileCount)")
                 .font(.system(size: max(settings.sidebarFontSize - 2.5, 8), weight: .medium, design: .monospaced))
                 .foregroundStyle(.secondary.opacity(0.8))
                 .padding(.trailing, 2)
@@ -374,25 +470,24 @@ struct SourceControlChangesView: View {
             }
         }
         .contentShape(Rectangle())
-        .onHover { isHovering in
-            hoveredNodeID = isHovering ? key : (hoveredNodeID == key ? nil : hoveredNodeID)
-        }
-        .onTapGesture {
-            withAnimation(.snappy(duration: 0.15)) {
-                if isCollapsed {
-                    collapsedNodes.remove(key)
-                } else {
-                    collapsedNodes.insert(key)
-                }
-            }
-        }
+        .onHover { isHovered = $0 }
+        .onTapGesture(perform: toggleCollapsed)
     }
+}
 
-    private func fileRow(file: GitFileItem, depth: Int) -> some View {
+private struct FileChangeRow: View {
+    let workspace: WorkspaceModel
+    let model: SourceControlModel
+    let file: GitFileItem
+    let depth: Int
+
+    private var settings: EditorSettings { .shared }
+    @State private var isHovered = false
+
+    var body: some View {
         let fileURL = workspace.rootURL.appending(path: file.relativePath)
-        let isHovered = hoveredNodeID == file.id
 
-        return HStack(spacing: 5) {
+        HStack(spacing: 5) {
             if depth > 0 {
                 Spacer().frame(width: CGFloat(depth * 12))
             }
@@ -468,9 +563,7 @@ struct SourceControlChangesView: View {
             }
         }
         .contentShape(Rectangle())
-        .onHover { isHovering in
-            hoveredNodeID = isHovering ? file.id : (hoveredNodeID == file.id ? nil : hoveredNodeID)
-        }
+        .onHover { isHovered = $0 }
         .onTapGesture {
             workspace.openDiff(for: fileURL)
         }
@@ -491,76 +584,6 @@ struct SourceControlChangesView: View {
             Button("Show in Finder") { Finder.reveal(fileURL) }
             Button("Copy Path") { Finder.copyPath(fileURL) }
             Button("Copy Relative Path") { Finder.copyPath(file.relativePath) }
-        }
-    }
-
-    // MARK: - Tree Construction
-
-    private func buildChangeTree(from files: [GitFileItem]) -> [ChangeTreeNode] {
-        class MutableNode {
-            let name: String
-            let relativePath: String
-            let isDirectory: Bool
-            var file: GitFileItem?
-            var childrenMap: [String: MutableNode] = [:]
-
-            init(name: String, relativePath: String, isDirectory: Bool, file: GitFileItem? = nil) {
-                self.name = name
-                self.relativePath = relativePath
-                self.isDirectory = isDirectory
-                self.file = file
-            }
-
-            func toImmutable() -> ChangeTreeNode {
-                let sortedChildren = childrenMap.values.map { $0.toImmutable() }.sorted { a, b in
-                    if a.isDirectory != b.isDirectory {
-                        return a.isDirectory && !b.isDirectory
-                    }
-                    return a.name.localizedStandardCompare(b.name) == .orderedAscending
-                }
-                return ChangeTreeNode(
-                    id: relativePath,
-                    name: name,
-                    relativePath: relativePath,
-                    isDirectory: isDirectory,
-                    file: file,
-                    children: sortedChildren
-                )
-            }
-        }
-
-        let root = MutableNode(name: "", relativePath: "", isDirectory: true)
-
-        for item in files {
-            let components = item.relativePath.split(separator: "/").map(String.init)
-            var current = root
-            var currentPath = ""
-            for (index, comp) in components.enumerated() {
-                currentPath = currentPath.isEmpty ? comp : "\(currentPath)/\(comp)"
-                let isLast = index == components.count - 1
-                if let existing = current.childrenMap[comp] {
-                    if isLast {
-                        existing.file = item
-                    }
-                    current = existing
-                } else {
-                    let newNode = MutableNode(
-                        name: comp,
-                        relativePath: currentPath,
-                        isDirectory: !isLast,
-                        file: isLast ? item : nil
-                    )
-                    current.childrenMap[comp] = newNode
-                    current = newNode
-                }
-            }
-        }
-
-        return root.childrenMap.values.map { $0.toImmutable() }.sorted { a, b in
-            if a.isDirectory != b.isDirectory {
-                return a.isDirectory && !b.isDirectory
-            }
-            return a.name.localizedStandardCompare(b.name) == .orderedAscending
         }
     }
 }

@@ -21,6 +21,10 @@ final class LineNumberRulerView: NSRulerView {
     private var diffMarkers: [Int: LineDiffKind] = [:]
     var onDiffMarkerClicked: ((Int, NSRect) -> Void)?
 
+    private static let diffAddedColor = NSColor(red: 0.16, green: 0.65, blue: 0.27, alpha: 1.0)
+    private static let diffModifiedColor = NSColor(red: 0.13, green: 0.47, blue: 0.83, alpha: 1.0)
+    private static let diffDeletedColor = NSColor(red: 0.84, green: 0.23, blue: 0.29, alpha: 1.0)
+
     private var font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
     private let leadingPadding: CGFloat = 6
     private let trailingPadding: CGFloat = 6
@@ -148,9 +152,10 @@ final class LineNumberRulerView: NSRulerView {
 
                 let baseline = origin.y + frame.minY + line.typographicBounds.minY + line.glyphOrigin.y
                 let y = convert(NSPoint(x: 0, y: baseline), from: textView).y - font.ascender
-                let label = NSAttributedString(string: "\(index + 1)", attributes: index == currentLine ? current : normal)
-                let x = bounds.width - trailingPadding - label.size().width
-                label.draw(at: NSPoint(x: x, y: y))
+                let attributes = index == currentLine ? current : normal
+                let label = "\(index + 1)" as NSString
+                let x = bounds.width - trailingPadding - label.size(withAttributes: attributes).width
+                label.draw(at: NSPoint(x: x, y: y), withAttributes: attributes)
 
                 // Gutter Git Diff Indicator (VS Code style: 3pt vertical stripe on right edge; wedge triangle for deletion)
                 if let diffKind = diffMarkers[index + 1] {
@@ -160,18 +165,14 @@ final class LineNumberRulerView: NSRulerView {
 
                     switch diffKind {
                     case .added:
-                        NSColor(red: 0.16, green: 0.65, blue: 0.27, alpha: 1.0).setFill()
-                        let markerRect = NSRect(x: rightX - 3.0, y: markerY, width: 3.0, height: markerHeight)
-                        let path = NSBezierPath(rect: markerRect)
-                        path.fill()
+                        Self.diffAddedColor.setFill()
+                        NSRect(x: rightX - 3.0, y: markerY, width: 3.0, height: markerHeight).fill()
                     case .modified:
-                        NSColor(red: 0.13, green: 0.47, blue: 0.83, alpha: 1.0).setFill()
-                        let markerRect = NSRect(x: rightX - 3.0, y: markerY, width: 3.0, height: markerHeight)
-                        let path = NSBezierPath(rect: markerRect)
-                        path.fill()
+                        Self.diffModifiedColor.setFill()
+                        NSRect(x: rightX - 3.0, y: markerY, width: 3.0, height: markerHeight).fill()
                     case .deleted:
                         // VS Code renders deleted lines as an arrow/wedge pointing into the editor
-                        NSColor(red: 0.84, green: 0.23, blue: 0.29, alpha: 1.0).setFill()
+                        Self.diffDeletedColor.setFill()
                         let triangle = NSBezierPath()
                         let triSize: CGFloat = 5.0
                         let triY = markerY
@@ -238,9 +239,17 @@ final class LineNumberRulerView: NSRulerView {
             let index = lineIndex(for: offset)
             return index + 1
         }
-        for i in 1...lineStarts.count {
-            if let rect = rectForLine(i), point.y >= rect.minY && point.y <= rect.maxY {
-                return i
+        var low = 1
+        var high = lineStarts.count
+        while low <= high {
+            let mid = (low + high) / 2
+            guard let rect = rectForLine(mid) else { return nil }
+            if point.y < rect.minY {
+                high = mid - 1
+            } else if point.y > rect.maxY {
+                low = mid + 1
+            } else {
+                return mid
             }
         }
         return nil
@@ -310,7 +319,7 @@ final class LineNumberRulerView: NSRulerView {
     /// Fits the widest line number, with room for at least three digits.
     private func updateThickness() {
         let digits = max(3, String(lineStarts.count).count)
-        let digitWidth = NSAttributedString(string: "8", attributes: [.font: font]).size().width
+        let digitWidth = ("8" as NSString).size(withAttributes: [.font: font]).width
         let thickness = ceil(leadingPadding + CGFloat(digits) * digitWidth + trailingPadding)
         if ruleThickness != thickness {
             ruleThickness = thickness

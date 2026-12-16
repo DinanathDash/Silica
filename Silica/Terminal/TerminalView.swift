@@ -241,6 +241,7 @@ final class TerminalView: NSView {
         center.removeObserver(self, name: NSWindow.didBecomeKeyNotification, object: nil)
         center.removeObserver(self, name: NSWindow.didResignKeyNotification, object: nil)
         guard let window else {
+            stopAutoscroll()
             updateFocus()
             return
         }
@@ -388,13 +389,19 @@ final class TerminalView: NSView {
 
     /// Shows the cursor and starts its blink over, as typing does.
     func restartCursorBlink() {
-        blinkTimer?.invalidate()
-        blinkTimer = nil
         if isCursorBlinkedOff {
             isCursorBlinkedOff = false
             invalidateCursorRow()
         }
-        guard isFocused, cursor?.blinks == true else { return }
+        guard isFocused, cursor?.blinks == true else {
+            blinkTimer?.invalidate()
+            blinkTimer = nil
+            return
+        }
+        if let blinkTimer, blinkTimer.isValid {
+            blinkTimer.fireDate = Date(timeIntervalSinceNow: 0.6)
+            return
+        }
         let timer = Timer(timeInterval: 0.6, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
@@ -675,6 +682,9 @@ final class TerminalView: NSView {
         if codepoint < 0x10000 {
             var character = UniChar(codepoint)
             CTFontGetGlyphsForCharacters(fonts[variant], &character, &glyph, 1)
+        }
+        if glyphCaches[variant].count >= 4096 {
+            glyphCaches[variant].removeAll(keepingCapacity: true)
         }
         glyphCaches[variant][codepoint] = glyph
         return glyph

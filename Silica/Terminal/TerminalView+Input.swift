@@ -20,6 +20,7 @@ extension TerminalView {
     }
 
     override func resignFirstResponder() -> Bool {
+        stopAutoscroll()
         DispatchQueue.main.async { [weak self] in self?.updateFocus() }
         return true
     }
@@ -646,7 +647,7 @@ extension TerminalView {
         }
     }
 
-    private func stopAutoscroll() {
+    func stopAutoscroll() {
         autoscrollTimer?.invalidate()
         autoscrollTimer = nil
     }

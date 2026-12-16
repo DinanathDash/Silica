@@ -11,7 +11,9 @@ final class FileSizeCache {
     private var shallowCountCache: [URL: (count: Int, date: Date)] = [:]
     private var inFlight: Set<URL> = []
     private var pendingQueue: [URL] = []
+    private var activeTasks: [URL: Task<Void, Never>] = [:]
     private var activeScans = 0
+    private var generation = 0
     private let maxConcurrentScans = 3
     private let cacheLifetime: TimeInterval = 300 // 5 minutes cache
 
@@ -25,8 +27,12 @@ final class FileSizeCache {
             if let values = try? node.url.resourceValues(forKeys: [.fileSizeKey]),
                let size = values.fileSize {
                 let size64 = Int64(size)
-                pruneIfNeeded()
-                cache[node.url] = (size64, Date())
+                let url = node.url
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.pruneIfNeeded()
+                    self.cache[url] = (size64, Date())
+                }
                 return ByteCountFormatter.string(fromByteCount: size64, countStyle: .file)
             }
             return nil
@@ -37,7 +43,12 @@ final class FileSizeCache {
             return ByteCountFormatter.string(fromByteCount: cached.size, countStyle: .file)
         }
 
-        requestDirectorySize(for: node.url)
+        if !inFlight.contains(node.url) {
+            let url = node.url
+            Task { @MainActor [weak self] in
+                self?.requestDirectorySize(for: url)
+            }
+        }
 
         if let shallow = shallowCountCache[node.url], Date().timeIntervalSince(shallow.date) < cacheLifetime {
             return "\(shallow.count) item\(shallow.count == 1 ? "" : "s")"
@@ -56,11 +67,16 @@ final class FileSizeCache {
         }
         if shallowCountCache.count > 500 {
             shallowCountCache = shallowCountCache.filter { now.timeIntervalSince($0.value.date) < cacheLifetime }
+            if shallowCountCache.count > 1000 {
+                let toKeep = shallowCountCache.sorted { $0.value.date > $1.value.date }.prefix(500)
+                shallowCountCache = Dictionary(uniqueKeysWithValues: Array(toKeep))
+            }
         }
     }
 
     private func requestDirectorySize(for url: URL) {
         guard !inFlight.contains(url) else { return }
+        if let cached = cache[url], Date().timeIntervalSince(cached.date) < cacheLifetime { return }
         inFlight.insert(url)
         pendingQueue.append(url)
         if pendingQueue.count > 64 {
@@ -73,19 +89,24 @@ final class FileSizeCache {
     private func drainPendingScans() {
         while activeScans < maxConcurrentScans, !pendingQueue.isEmpty {
             let url = pendingQueue.removeFirst()
+            let currentGeneration = generation
             activeScans += 1
-            Task.detached(priority: .utility) {
-                let shallowCount = (try? FileManager.default.contentsOfDirectory(atPath: url.path(percentEncoded: false)))?.count
-                let total = DirectorySizeScanner.computeSize(at: url)
+            activeTasks[url] = Task.detached(priority: .utility) { [weak self] in
+                let shallowCount = Task.isCancelled ? nil : (try? FileManager.default.contentsOfDirectory(atPath: url.path(percentEncoded: false)))?.count
+                let total = Task.isCancelled ? nil : DirectorySizeScanner.computeSize(at: url)
                 await MainActor.run {
-                    self.activeScans -= 1
+                    guard let self else { return }
+                    self.activeTasks.removeValue(forKey: url)
+                    self.activeScans = max(0, self.activeScans - 1)
                     self.inFlight.remove(url)
-                    if let shallowCount {
-                        self.shallowCountCache[url] = (shallowCount, Date())
-                    }
-                    if let total {
+                    if !Task.isCancelled && self.generation == currentGeneration {
                         self.pruneIfNeeded()
-                        self.cache[url] = (total, Date())
+                        if let shallowCount {
+                            self.shallowCountCache[url] = (shallowCount, Date())
+                        }
+                        if let total {
+                            self.cache[url] = (total, Date())
+                        }
                     }
                     self.drainPendingScans()
                 }
@@ -99,6 +120,11 @@ final class FileSizeCache {
     }
 
     func clear() {
+        generation &+= 1
+        for task in activeTasks.values {
+            task.cancel()
+        }
+        activeTasks.removeAll()
         cache.removeAll()
         shallowCountCache.removeAll()
         inFlight.removeAll()

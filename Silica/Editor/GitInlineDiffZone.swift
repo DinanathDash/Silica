@@ -21,6 +21,7 @@ final class GitInlineDiffZoneController {
 
     private var hostingView: NSHostingView<GitInlineDiffZoneView>?
     private weak var containerView: NSView?
+    private var ownerID: ObjectIdentifier?
     private var scrollObserver: NSObjectProtocol?
     private var windowResizeObserver: NSObjectProtocol?
 
@@ -42,6 +43,7 @@ final class GitInlineDiffZoneController {
     ) {
         close()
         self.containerView = containerView
+        self.ownerID = ObjectIdentifier(containerView)
 
         let rootView = GitInlineDiffZoneView(
             hunk: hunk,
@@ -114,6 +116,18 @@ final class GitInlineDiffZoneController {
         }
     }
 
+    func close(ifOwnedBy view: NSView) {
+        if containerView === view {
+            close()
+        }
+    }
+
+    func close(ifOwnerID id: ObjectIdentifier) {
+        if ownerID == id {
+            close()
+        }
+    }
+
     func close() {
         if let scrollObserver {
             NotificationCenter.default.removeObserver(scrollObserver)
@@ -126,6 +140,7 @@ final class GitInlineDiffZoneController {
         hostingView?.removeFromSuperview()
         hostingView = nil
         containerView = nil
+        ownerID = nil
     }
 
     isolated deinit {

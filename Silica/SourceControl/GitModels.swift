@@ -249,9 +249,7 @@ struct GitCommitItem: Identifiable, Hashable, Sendable {
         } else if seconds < 86400 * 7 {
             return "\(seconds / 86400)d"
         } else {
-            let formatter = DateFormatter()
-            formatter.dateFormat = "MMM d"
-            return formatter.string(from: date)
+            return date.formatted(.dateTime.month(.abbreviated).day())
         }
     }
 }

@@ -57,7 +57,7 @@ final class TerminalSession {
     /// Lines kept above the screen, give or take: the emulator trims a page at a time.
     private static let scrollbackLines = 10_000
     /// A second limit for lines that are unusually costly to keep.
-    private static let scrollbackBytes = 256 << 20
+    private static let scrollbackBytes = 32 << 20
     /// How long a program may hold the screen still before it's drawn anyway, so one
     /// that dies in the middle of a frame doesn't freeze the terminal.
     private static let renderHoldLimit: TimeInterval = 1
@@ -286,21 +286,21 @@ final class TerminalSession {
             isCommandActive = false
             commandStartTime = nil
             pendingCommandText = ""
-        } else if let str = String(data: data, encoding: .utf8) {
-            if str.contains("\r") || str.contains("\n") {
-                let trimmed = pendingCommandText.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmed.isEmpty {
-                    commandStartTime = Date()
-                    isCommandActive = true
-                    wasCancelled = false
-                }
-                pendingCommandText = ""
-            } else {
-                pendingCommandText += str
-                if pendingCommandText.count > 1024 {
-                    pendingCommandText = String(pendingCommandText.suffix(1024))
-                }
+        } else if data.contains(0x0D) || data.contains(0x0A) {
+            let trimmed = pendingCommandText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                commandStartTime = Date()
+                isCommandActive = true
+                wasCancelled = false
             }
+            pendingCommandText = ""
+        } else if data.count <= 2048, let str = String(data: data, encoding: .utf8) {
+            pendingCommandText += str
+            if pendingCommandText.count > 1024 {
+                pendingCommandText = String(pendingCommandText.suffix(1024))
+            }
+        } else if data.count > 2048 {
+            pendingCommandText = String(decoding: data.suffix(1024), as: UTF8.self)
         }
         process?.write(data)
     }
