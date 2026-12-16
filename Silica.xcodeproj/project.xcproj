@@ -39,6 +39,7 @@
         {
           "target": "SilicaTests",
           "inclusions": [
+            "Editor/GitDiffMarkers.swift",
             "Editor/Syntax/SyntaxColoring.swift",
             "Keybinds/KeyCommand.swift",
             "Keybinds/KeyboardLayout.swift",

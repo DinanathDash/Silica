@@ -18,7 +18,10 @@ final class MinimapView: NSView {
     private let rowHeight: CGFloat = 2
     private let blockHeight: CGFloat = 1.5
     private let columnWidth: CGFloat = 1
-    private let horizontalPadding: CGFloat = 6
+    private let gutterX: CGFloat = 2
+    private let gutterWidth: CGFloat = 2.5
+    private let leadingPadding: CGFloat = 7
+    private let trailingPadding: CGFloat = 6
     /// Opacity of the character blocks; full-strength colors are too loud at this size.
     private let textOpacity: CGFloat = 0.6
 
@@ -109,12 +112,51 @@ final class MinimapView: NSView {
 
         drawSelection(in: context, metrics: metrics)
         drawText(storage, in: context, metrics: metrics, dirtyRect: dirtyRect)
+        drawGitDiff(in: context, metrics: metrics, dirtyRect: dirtyRect)
 
         let sliderOpacity: CGFloat = drag != nil ? 0.16 : isHovering ? 0.11 : 0.07
         context.setFillColor(NSColor.labelColor.withAlphaComponent(sliderOpacity).cgColor)
         context.fill(metrics.slider)
 
         drawDivider(in: context)
+    }
+
+    /// VS Code-style leading gutter bars for added, modified, and deleted lines.
+    private func drawGitDiff(in context: CGContext, metrics: Metrics, dirtyRect: NSRect) {
+        guard let controller else { return }
+        let markers = controller.diffMarkers
+        guard !markers.isEmpty else { return }
+
+        let firstRow = max(0, Int((metrics.offset + dirtyRect.minY) / rowHeight))
+        let lastRow = min(metrics.lineCount - 1, Int((metrics.offset + dirtyRect.maxY) / rowHeight))
+        guard firstRow <= lastRow else { return }
+
+        var addedRects: [CGRect] = []
+        var modifiedRects: [CGRect] = []
+        var deletedRects: [CGRect] = []
+
+        for run in GitDiffMinimapLayout.runs(markers: markers, visibleRows: firstRow...lastRow) {
+            let y = CGFloat(run.startRow) * rowHeight - metrics.offset
+            let rect = CGRect(x: gutterX, y: y, width: gutterWidth, height: CGFloat(run.rowCount) * rowHeight)
+            switch run.kind {
+            case .added: addedRects.append(rect)
+            case .modified: modifiedRects.append(rect)
+            case .deleted: deletedRects.append(rect)
+            }
+        }
+
+        if !addedRects.isEmpty {
+            context.setFillColor(GitDiffLineKind.added.gutterColor.cgColor)
+            context.fill(addedRects)
+        }
+        if !modifiedRects.isEmpty {
+            context.setFillColor(GitDiffLineKind.modified.gutterColor.cgColor)
+            context.fill(modifiedRects)
+        }
+        if !deletedRects.isEmpty {
+            context.setFillColor(GitDiffLineKind.deleted.gutterColor.cgColor)
+            context.fill(deletedRects)
+        }
     }
 
     /// A hairline down the leading edge, setting the minimap apart from the text.
@@ -130,17 +172,19 @@ final class MinimapView: NSView {
         let selection = controller.textView.selectedRange()
         let accent = NSColor.controlAccentColor
         let cursorLine = controller.lineNumber(at: selection.location)
+        let highlightX = leadingPadding
+        let highlightWidth = max(0, bounds.width - highlightX)
 
         if selection.length > 0 {
             let lastLine = controller.lineNumber(at: max(selection.location, NSMaxRange(selection) - 1))
             let top = CGFloat(cursorLine - 1) * rowHeight - metrics.offset
             let height = CGFloat(lastLine - cursorLine + 1) * rowHeight
             context.setFillColor(accent.withAlphaComponent(0.25).cgColor)
-            context.fill(NSRect(x: 0, y: top, width: bounds.width, height: height))
+            context.fill(NSRect(x: highlightX, y: top, width: highlightWidth, height: height))
         } else {
             let top = CGFloat(cursorLine - 1) * rowHeight - metrics.offset
             context.setFillColor(accent.withAlphaComponent(0.6).cgColor)
-            context.fill(NSRect(x: 0, y: top, width: bounds.width, height: rowHeight))
+            context.fill(NSRect(x: highlightX, y: top, width: highlightWidth, height: rowHeight))
         }
     }
 
@@ -150,7 +194,8 @@ final class MinimapView: NSView {
         let text = storage.string as NSString
         let length = text.length
         let tabWidth = EditorTextView.tabWidth
-        let maxColumns = Int((bounds.width - 2 * horizontalPadding) / columnWidth)
+        let maxColumns = Int((bounds.width - leadingPadding - trailingPadding) / columnWidth)
+        guard maxColumns > 0 else { return }
 
         let firstRow = max(0, Int((metrics.offset + dirtyRect.minY) / rowHeight))
         let lastRow = min(metrics.lineCount - 1, Int((metrics.offset + dirtyRect.maxY) / rowHeight))
@@ -188,7 +233,7 @@ final class MinimapView: NSView {
                     rectsColor = spanColor
                 }
                 rects.append(CGRect(
-                    x: horizontalPadding + CGFloat(spanStart) * columnWidth, y: y,
+                    x: leadingPadding + CGFloat(spanStart) * columnWidth, y: y,
                     width: CGFloat(end - spanStart) * columnWidth, height: blockHeight
                 ))
                 spanStart = -1

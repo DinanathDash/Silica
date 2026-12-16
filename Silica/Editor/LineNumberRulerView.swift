@@ -12,18 +12,14 @@ final class LineNumberRulerView: NSRulerView {
     private var lineStarts: [Int] = [0]
     private var lineStartsAreStale = true
 
-    enum LineDiffKind: Equatable {
-        case added
-        case modified
-        case deleted
-    }
+    typealias LineDiffKind = GitDiffLineKind
 
     private var diffMarkers: [Int: LineDiffKind] = [:]
     var onDiffMarkerClicked: ((Int, NSRect) -> Void)?
 
-    private static let diffAddedColor = NSColor(red: 0.16, green: 0.65, blue: 0.27, alpha: 1.0)
-    private static let diffModifiedColor = NSColor(red: 0.13, green: 0.47, blue: 0.83, alpha: 1.0)
-    private static let diffDeletedColor = NSColor(red: 0.84, green: 0.23, blue: 0.29, alpha: 1.0)
+    private static var diffAddedColor: NSColor { GitDiffLineKind.added.gutterColor }
+    private static var diffModifiedColor: NSColor { GitDiffLineKind.modified.gutterColor }
+    private static var diffDeletedColor: NSColor { GitDiffLineKind.deleted.gutterColor }
 
     private var font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
     private let leadingPadding: CGFloat = 6

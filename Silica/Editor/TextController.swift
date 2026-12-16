@@ -32,6 +32,7 @@ final class TextController: NSObject, NSTextViewDelegate {
         let editors = NSHashTable<TextController>.weakObjects()
         var gitDiffTask: Task<Void, Never>?
         var currentHunks: [GitHunk] = []
+        var diffMarkers: [Int: GitDiffLineKind] = [:]
     }
 
     deinit {
@@ -166,6 +167,9 @@ final class TextController: NSObject, NSTextViewDelegate {
         scrollView.verticalRulerView = ruler
         scrollView.hasVerticalRuler = true
         scrollView.rulersVisible = EditorSettings.shared.showsLineNumbers
+        if !shared.diffMarkers.isEmpty {
+            ruler.updateGitDiff(markers: shared.diffMarkers)
+        }
         lineNumbers = ruler
 
         minimap = MinimapView(controller: self)
@@ -692,8 +696,13 @@ final class TextController: NSObject, NSTextViewDelegate {
             guard let self, let sharedRef, !Task.isCancelled else { return }
             guard let buffer = self.buffer, !buffer.isUntitled, let projectURL = buffer.projectURL else {
                 sharedRef.currentHunks = []
+                let diffChanged = !sharedRef.diffMarkers.isEmpty
+                sharedRef.diffMarkers = [:]
                 for editor in sharedRef.editors.allObjects {
                     editor.lineNumbers?.updateGitDiff(markers: [:])
+                    if diffChanged {
+                        editor.minimap.needsDisplay = true
+                    }
                 }
                 return
             }
@@ -701,13 +710,19 @@ final class TextController: NSObject, NSTextViewDelegate {
             let result = await self.computeGitDiff(fileURL: fileURL, in: projectURL)
             guard !Task.isCancelled else { return }
             sharedRef.currentHunks = result.hunks
+            let diffChanged = sharedRef.diffMarkers != result.markers
+            sharedRef.diffMarkers = result.markers
             for editor in sharedRef.editors.allObjects {
                 editor.lineNumbers?.updateGitDiff(markers: result.markers)
+                if diffChanged {
+                    editor.minimap.needsDisplay = true
+                }
             }
         }
     }
 
     var currentHunks: [GitHunk] { shared.currentHunks }
+    var diffMarkers: [Int: GitDiffLineKind] { shared.diffMarkers }
 
     private func computeGitDiff(
         fileURL: URL,
