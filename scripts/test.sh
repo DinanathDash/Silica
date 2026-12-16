@@ -32,4 +32,16 @@ xcodebuild \
   CODE_SIGN_IDENTITY="-" \
   build 2>&1 | tail -n 8
 
-printf '\n✓ Build passed successfully!\n'
+step "Running SilicaTests"
+xcodebuild \
+  -project Silica.xcodeproj \
+  -scheme SilicaTests \
+  -configuration Debug \
+  -destination 'platform=macOS' \
+  -derivedDataPath "$DERIVED" \
+  -skipPackagePluginValidation \
+  CODE_SIGN_STYLE=Manual \
+  CODE_SIGN_IDENTITY="-" \
+  test 2>&1 | tail -n 12
+
+printf '\n✓ Build and tests passed successfully!\n'
