@@ -326,6 +326,7 @@ final class GitHubProfileCache {
 
     @ObservationIgnored private var cachedToken: String?
     @ObservationIgnored private var repositoriesTask: Task<Void, Never>?
+    @ObservationIgnored private var statusTask: Task<Void, Never>?
 
     init() {
         self.user = UserDefaults.standard.string(forKey: "cachedGitHubUser")
@@ -343,11 +344,26 @@ final class GitHubProfileCache {
     }
 
     func checkStatus(force: Bool = false) async {
-        guard !isChecking else { return }
+        if let existing = statusTask {
+            await existing.value
+            if !force { return }
+        }
         if !force, user != nil, cachedToken != nil { return }
-        isChecking = true
-        defer { isChecking = false }
 
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.isChecking = true
+            defer {
+                self.isChecking = false
+                self.statusTask = nil
+            }
+            await self.performCheckStatus(force: force)
+        }
+        statusTask = task
+        await task.value
+    }
+
+    private func performCheckStatus(force: Bool) async {
         if let stored = GitHubCredentials.storedToken() {
             do {
                 let profile = try await GitHubAPI.user(token: stored)
@@ -366,15 +382,20 @@ final class GitHubProfileCache {
             }
         }
 
-        await refreshCLIStatus()
+        let cliToken = await GitHubCredentials.cliToken()
+        if let cliToken, !cliToken.isEmpty {
+            cliIsSignedIn = true
+        } else {
+            let status = await GitRunner.shared.runGH(arguments: ["auth", "status"], in: URL(filePath: RealHome.path))
+            cliIsSignedIn = status.isSuccess
+        }
 
         guard !UserDefaults.standard.bool(forKey: Self.cliDeclinedDefaultsKey) else {
             if tokenSource == .githubCLI { clearUser() }
             return
         }
 
-        if let cliToken = await GitHubCredentials.cliToken() {
-            cliIsSignedIn = true
+        if let cliToken {
             if let profile = try? await GitHubAPI.user(token: cliToken) {
                 applyProfile(login: profile.login, name: profile.name, avatarURL: profile.avatarURL, token: cliToken, source: .githubCLI)
                 return
@@ -457,13 +478,16 @@ final class GitHubProfileCache {
         }
         guard force || repositories.isEmpty else { return }
 
-        let task = Task { @MainActor [weak self] in
+        var task: Task<Void, Never>?
+        let created = Task { @MainActor [weak self] in
             guard let self else { return }
             self.isLoadingRepositories = true
             self.repositoriesError = nil
             defer {
-                self.isLoadingRepositories = false
-                self.repositoriesTask = nil
+                if self.repositoriesTask == task {
+                    self.isLoadingRepositories = false
+                    self.repositoriesTask = nil
+                }
             }
 
             if self.cachedToken == nil {
@@ -509,8 +533,9 @@ final class GitHubProfileCache {
                 }
             }
         }
-        repositoriesTask = task
-        await task.value
+        task = created
+        repositoriesTask = created
+        await created.value
     }
 
     func clone(_ target: GitHubCloneTarget) async throws -> URL {
@@ -550,6 +575,8 @@ final class GitHubProfileCache {
         )
 
         guard result.isSuccess else {
+            // Remove partial directory created during a failed or cancelled clone.
+            try? FileManager.default.removeItem(at: destination)
             let line = result.stderr
                 .split(whereSeparator: \.isNewline)
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }

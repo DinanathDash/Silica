@@ -79,13 +79,10 @@ struct GitHubCloneView: View {
         }
         .task {
             await gitHub.checkStatus(force: false)
+        }
+        .task(id: gitHub.isConnected) {
             if gitHub.isConnected {
                 await gitHub.loadRepositories()
-            }
-        }
-        .onChange(of: gitHub.isConnected) { _, connected in
-            if connected {
-                Task { await gitHub.loadRepositories() }
             }
         }
         .onChange(of: search) { _, newValue in

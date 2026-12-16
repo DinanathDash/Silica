@@ -1,6 +1,50 @@
 import AppKit
+import Darwin
 import Foundation
-import MachO
+
+private nonisolated(unsafe) var crashLogPathPointer: UnsafeMutablePointer<CChar>?
+
+private nonisolated func writeSignalAscii(_ fd: Int32, _ pointer: UnsafePointer<UInt8>, _ length: Int) {
+    var written = 0
+    while written < length {
+        let count = Darwin.write(fd, pointer + written, length - written)
+        if count > 0 {
+            written += count
+        } else if count < 0 && errno == EINTR {
+            continue
+        } else {
+            break
+        }
+    }
+}
+
+private nonisolated func writeSignalStaticString(_ fd: Int32, _ text: StaticString) {
+    text.withUTF8Buffer { buffer in
+        guard let base = buffer.baseAddress else { return }
+        writeSignalAscii(fd, base, buffer.count)
+    }
+}
+
+private nonisolated func writeSignalInt32(_ fd: Int32, _ value: Int32) {
+    var buffer = [UInt8](repeating: 0, count: 16)
+    var v = Int64(value)
+    let isNegative = v < 0
+    if isNegative { v = -v }
+    var idx = buffer.count
+    repeat {
+        idx -= 1
+        buffer[idx] = UInt8(48 + (v % 10))
+        v /= 10
+    } while v > 0
+    if isNegative {
+        idx -= 1
+        buffer[idx] = 45
+    }
+    buffer.withUnsafeBufferPointer { ptr in
+        guard let base = ptr.baseAddress else { return }
+        writeSignalAscii(fd, base + idx, buffer.count - idx)
+    }
+}
 
 nonisolated(unsafe) private let uncaughtExceptionHandler: (@convention(c) (NSException) -> Void) = { exception in
     let symbols = exception.callStackSymbols.joined(separator: "\n  ")
@@ -9,15 +53,28 @@ nonisolated(unsafe) private let uncaughtExceptionHandler: (@convention(c) (NSExc
 }
 
 nonisolated(unsafe) private let fatalSignalHandler: (@convention(c) (Int32) -> Void) = { signum in
-    let symbols = Thread.callStackSymbols.joined(separator: "\n  ")
-    let msg = "CRASH: Received fatal signal \(signum)\nCall stack:\n  \(symbols)"
-    AppLogger.emergencyLogSync(category: "SignalHandler", message: msg)
-    exit(signum)
+    // Only async-signal-safe POSIX calls are valid inside a signal handler.
+    if let path = crashLogPathPointer {
+        let fd = Darwin.open(path, O_WRONLY | O_CREAT | O_APPEND, 0o644)
+        if fd >= 0 {
+            writeSignalStaticString(fd, "\n[CRASH] [SignalHandler] Received fatal signal ")
+            writeSignalInt32(fd, signum)
+            writeSignalStaticString(fd, "\n")
+            var frames = [UnsafeMutableRawPointer?](repeating: nil, count: 64)
+            let frameCount = backtrace(&frames, Int32(frames.count))
+            if frameCount > 0 {
+                backtrace_symbols_fd(&frames, frameCount, fd)
+            }
+            Darwin.close(fd)
+        }
+    }
+    Darwin.signal(signum, SIG_DFL)
+    Darwin.raise(signum)
 }
 
-/// High-performance, memory-aware logging system with automatic log rotation,
+/// High-performance, memory-aware logging system with FIFO ordering, automatic log rotation,
 /// maximum file size caps, and age-based purging.
-actor AppLogger {
+nonisolated final class AppLogger: @unchecked Sendable {
     static let shared = AppLogger()
 
     enum Level: String, Sendable {
@@ -32,6 +89,7 @@ actor AppLogger {
     private let maxRotatedFiles = 5                  // Keep silica.log, silica.1.log ... silica.5.log (~30 MB max)
     private let maxAgeSeconds: TimeInterval = 7 * 86400 // 7 days auto-purge
 
+    private let queue = DispatchQueue(label: "com.hieudinh.Silica.logger", qos: .utility)
     private let fileManager = FileManager.default
     private let logDirectory: URL
     private let currentLogFileURL: URL
@@ -66,31 +124,36 @@ actor AppLogger {
         self.fileHandle = handle
     }
 
-    // MARK: - Public API (Synchronous Dispatch via Task)
+    // MARK: - Public API (FIFO Serial Queue)
 
-    nonisolated static func debug(_ category: String, _ message: String) {
-        Task { await shared.write(level: .debug, category: category, message: message) }
+    static func debug(_ category: String, _ message: String) {
+        let now = Date()
+        shared.queue.async { shared.write(timestamp: now, level: .debug, category: category, message: message) }
     }
 
-    nonisolated static func info(_ category: String, _ message: String) {
-        Task { await shared.write(level: .info, category: category, message: message) }
+    static func info(_ category: String, _ message: String) {
+        let now = Date()
+        shared.queue.async { shared.write(timestamp: now, level: .info, category: category, message: message) }
     }
 
-    nonisolated static func warn(_ category: String, _ message: String) {
-        Task { await shared.write(level: .warn, category: category, message: message) }
+    static func warn(_ category: String, _ message: String) {
+        let now = Date()
+        shared.queue.async { shared.write(timestamp: now, level: .warn, category: category, message: message) }
     }
 
-    nonisolated static func error(_ category: String, _ message: String) {
-        Task { await shared.write(level: .error, category: category, message: message) }
+    static func error(_ category: String, _ message: String) {
+        let now = Date()
+        shared.queue.async { shared.write(timestamp: now, level: .error, category: category, message: message) }
     }
 
-    nonisolated static func memory(_ category: String, _ message: String) {
+    static func memory(_ category: String, _ message: String) {
+        let now = Date()
         let residentMB = currentResidentMemoryMB()
         let formatted = String(format: "%.1f MB | %@", residentMB, message)
-        Task { await shared.write(level: .memory, category: category, message: formatted) }
+        shared.queue.async { shared.write(timestamp: now, level: .memory, category: category, message: formatted) }
     }
 
-    nonisolated static var logFolderURL: URL {
+    static var logFolderURL: URL {
         let libraryURL = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask).first
             ?? URL(filePath: NSTemporaryDirectory())
         return libraryURL.appending(path: "Logs/Silica", directoryHint: .isDirectory)
@@ -112,21 +175,30 @@ actor AppLogger {
 
     @MainActor
     static func exportLogs(to destinationURL: URL) throws {
-        let folder = logFolderURL
-        let currentLog = folder.appending(path: "silica.log")
-        guard FileManager.default.fileExists(atPath: currentLog.path(percentEncoded: false)) else {
-            FileManager.default.createFile(atPath: destinationURL.path(percentEncoded: false), contents: Data("No logs recorded.\n".utf8))
-            return
+        try shared.queue.sync {
+            let folder = logFolderURL
+            let currentLog = folder.appending(path: "silica.log")
+            guard FileManager.default.fileExists(atPath: currentLog.path(percentEncoded: false)) else {
+                FileManager.default.createFile(atPath: destinationURL.path(percentEncoded: false), contents: Data("No logs recorded.\n".utf8))
+                return
+            }
+            if FileManager.default.fileExists(atPath: destinationURL.path(percentEncoded: false)) {
+                try FileManager.default.removeItem(at: destinationURL)
+            }
+            try FileManager.default.copyItem(at: currentLog, to: destinationURL)
         }
-        if FileManager.default.fileExists(atPath: destinationURL.path(percentEncoded: false)) {
-            try FileManager.default.removeItem(at: destinationURL)
-        }
-        try FileManager.default.copyItem(at: currentLog, to: destinationURL)
     }
 
     // MARK: - Crash & Exception Diagnostics
 
-    nonisolated static func installCrashAndExceptionHandlers() {
+    static func installCrashAndExceptionHandlers() {
+        let logDir = logFolderURL
+        try? FileManager.default.createDirectory(at: logDir, withIntermediateDirectories: true)
+        let logPath = logDir.appending(path: "silica.log").path(percentEncoded: false)
+        if crashLogPathPointer == nil {
+            crashLogPathPointer = strdup(logPath)
+        }
+
         NSSetUncaughtExceptionHandler(uncaughtExceptionHandler)
         let signals = [SIGSEGV, SIGBUS, SIGABRT, SIGILL, SIGFPE]
         for sig in signals {
@@ -134,7 +206,7 @@ actor AppLogger {
         }
     }
 
-    nonisolated static func emergencyLogSync(category: String, message: String) {
+    static func emergencyLogSync(category: String, message: String) {
         let formatter = ISO8601DateFormatter()
         let timestamp = formatter.string(from: Date())
         let line = "[\(timestamp)] [ERROR] [\(category)] \(message)\n"
@@ -155,7 +227,7 @@ actor AppLogger {
 
     // MARK: - Memory Measurement
 
-    nonisolated static func currentResidentMemoryMB() -> Double {
+    static func currentResidentMemoryMB() -> Double {
         var info = mach_task_basic_info()
         var count = mach_msg_type_number_t(MemoryLayout<mach_task_basic_info>.size / 4)
         let kerr = withUnsafeMutablePointer(to: &info) {
@@ -169,9 +241,9 @@ actor AppLogger {
 
     // MARK: - Internal File Writing & Rotation
 
-    private func write(level: Level, category: String, message: String) {
-        let timestamp = dateFormatter.string(from: Date())
-        let line = "[\(timestamp)] [\(level.rawValue)] [\(category)] \(message)\n"
+    private func write(timestamp: Date, level: Level, category: String, message: String) {
+        let timestampText = dateFormatter.string(from: timestamp)
+        let line = "[\(timestampText)] [\(level.rawValue)] [\(category)] \(message)\n"
         guard let data = line.data(using: .utf8) else { return }
 
         // Check if current file needs rotation

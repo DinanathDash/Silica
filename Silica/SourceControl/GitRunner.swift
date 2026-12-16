@@ -6,7 +6,8 @@ actor GitRunner {
     static let shared = GitRunner()
 
     private let gitExecutable = "/usr/bin/git"
-    private var mutationTails: [String: Task<Void, Never>] = [:]
+    private var activeMutations: Set<String> = []
+    private var mutationWaiters: [String: [MutationWaiter]] = [:]
 
     private static let defaultGitTimeout: TimeInterval = 30
     private static let networkGitTimeout: TimeInterval = 120
@@ -29,7 +30,7 @@ actor GitRunner {
         }
 
         let resolvedTimeout = timeout ?? Self.recommendedTimeout(for: arguments)
-        let repoKey = directory.standardizedFileURL.path(percentEncoded: false)
+        let repoKey = GitRepository.canonicalPath(directory.path(percentEncoded: false)).trimmingTrailingSlash
         let executable = gitExecutable
         let fullArgs = ["-C", directory.path(percentEncoded: false)] + arguments
         let commandStr = "git " + arguments.joined(separator: " ")
@@ -45,38 +46,73 @@ actor GitRunner {
             )
         }
 
-        let previousTail = mutationTails[repoKey]
-        let operationTask = Task<Result, Never> {
-            _ = await previousTail?.value
-            if Task.isCancelled {
-                return Result(exitCode: -1, stdout: "", stderr: "Operation cancelled.")
-            }
-            return await Self.executeProcess(
-                executableURL: URL(filePath: executable),
-                arguments: fullArgs,
-                currentDirectoryURL: nil,
-                extraEnvironment: [:],
-                timeout: resolvedTimeout,
-                logLabel: commandStr
-            )
+        guard await acquireMutationSlot(for: repoKey) else {
+            return Result(exitCode: -1, stdout: "", stderr: "Operation cancelled.")
         }
-        let tailTask = Task<Void, Never> {
-            _ = await operationTask.value
-        }
-        mutationTails[repoKey] = tailTask
+        defer { releaseMutationSlot(for: repoKey) }
 
-        defer {
-            // Clear tail reference once no newer task replaced it so closed repos leave no entries.
-            if mutationTails[repoKey] == tailTask {
-                mutationTails.removeValue(forKey: repoKey)
-            }
+        if Task.isCancelled {
+            return Result(exitCode: -1, stdout: "", stderr: "Operation cancelled.")
         }
+
+        return await Self.executeProcess(
+            executableURL: URL(filePath: executable),
+            arguments: fullArgs,
+            currentDirectoryURL: nil,
+            extraEnvironment: [:],
+            timeout: resolvedTimeout,
+            logLabel: commandStr
+        )
+    }
+
+    private func acquireMutationSlot(for repoKey: String) async -> Bool {
+        if Task.isCancelled { return false }
+        if !activeMutations.contains(repoKey) {
+            activeMutations.insert(repoKey)
+            return true
+        }
+
+        let waiter = MutationWaiter()
+        mutationWaiters[repoKey, default: []].append(waiter)
 
         return await withTaskCancellationHandler {
-            await operationTask.value
+            await withCheckedContinuation { continuation in
+                waiter.setContinuation(continuation)
+            }
         } onCancel: {
-            operationTask.cancel()
+            waiter.cancel()
+            Task { await self.pruneCancelledWaiters(for: repoKey) }
         }
+    }
+
+    private func pruneCancelledWaiters(for repoKey: String) {
+        guard var waiters = mutationWaiters[repoKey] else { return }
+        waiters.removeAll { $0.isCancelled }
+        if waiters.isEmpty {
+            mutationWaiters.removeValue(forKey: repoKey)
+        } else {
+            mutationWaiters[repoKey] = waiters
+        }
+    }
+
+    private func releaseMutationSlot(for repoKey: String) {
+        guard var waiters = mutationWaiters[repoKey], !waiters.isEmpty else {
+            activeMutations.remove(repoKey)
+            return
+        }
+        while !waiters.isEmpty {
+            let next = waiters.removeFirst()
+            if next.grantSlot() {
+                if waiters.isEmpty {
+                    mutationWaiters.removeValue(forKey: repoKey)
+                } else {
+                    mutationWaiters[repoKey] = waiters
+                }
+                return
+            }
+        }
+        mutationWaiters.removeValue(forKey: repoKey)
+        activeMutations.remove(repoKey)
     }
 
     /// Clones a repository on its own process without blocking workspace git operations.
@@ -208,6 +244,9 @@ actor GitRunner {
         environment["LC_ALL"] = "C"
         environment["GIT_TERMINAL_PROMPT"] = "0"
         environment["GIT_OPTIONAL_LOCKS"] = "0"
+        if environment["GIT_SSH_COMMAND"] == nil {
+            environment["GIT_SSH_COMMAND"] = "ssh -o BatchMode=yes"
+        }
         for (k, v) in extraEnvironment { environment[k] = v }
         process.environment = environment
 
@@ -224,49 +263,43 @@ actor GitRunner {
 
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
+                let ioQueue = DispatchQueue(label: "com.hieudinh.Silica.git.io", qos: .utility)
+                let pipeGroup = DispatchGroup()
                 let stdoutBuf = OutputBuffer()
                 let stderrBuf = OutputBuffer()
+                let stdoutHandle = stdoutPipe.fileHandleForReading
+                let stderrHandle = stderrPipe.fileHandleForReading
+                let stdoutSource = makePipeReadSource(handle: stdoutHandle, queue: ioQueue, group: pipeGroup, buffer: stdoutBuf)
+                let stderrSource = makePipeReadSource(handle: stderrHandle, queue: ioQueue, group: pipeGroup, buffer: stderrBuf)
 
                 let finishIfNeeded: @Sendable (Int32, String?) -> Void = { exitCode, overrideError in
                     guard state.markFinished() else { return }
                     state.cancelTimers()
 
-                    stdoutPipe.fileHandleForReading.readabilityHandler = nil
-                    stderrPipe.fileHandleForReading.readabilityHandler = nil
+                    stdoutSource.cancel()
+                    stderrSource.cancel()
 
-                    drainNonBlocking(handle: stdoutPipe.fileHandleForReading, into: stdoutBuf)
-                    drainNonBlocking(handle: stderrPipe.fileHandleForReading, into: stderrBuf)
+                    // Wait for cancel handlers on `ioQueue` to flush/close descriptors before reading buffers.
+                    ioQueue.async {
+                        let elapsedMs = Int((CFAbsoluteTimeGetCurrent() - startTime) * 1000)
+                        let outStr = stdoutBuf.string()
+                        var errStr = stderrBuf.string()
+                        if let overrideError, errStr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            errStr = overrideError
+                        }
 
-                    try? stdoutPipe.fileHandleForReading.close()
-                    try? stderrPipe.fileHandleForReading.close()
+                        if exitCode == 0 {
+                            AppLogger.debug("Git", "Done [\(elapsedMs)ms]: \(logLabel)")
+                        } else {
+                            AppLogger.warn("Git", "Failed [\(elapsedMs)ms, exit \(exitCode)]: \(logLabel) | Err: \(errStr.prefix(200))")
+                        }
 
-                    let elapsedMs = Int((CFAbsoluteTimeGetCurrent() - startTime) * 1000)
-                    let outStr = stdoutBuf.string()
-                    var errStr = stderrBuf.string()
-                    if let overrideError, errStr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        errStr = overrideError
+                        continuation.resume(returning: Result(
+                            exitCode: exitCode,
+                            stdout: outStr,
+                            stderr: errStr
+                        ))
                     }
-
-                    if exitCode == 0 {
-                        AppLogger.debug("Git", "Done [\(elapsedMs)ms]: \(logLabel)")
-                    } else {
-                        AppLogger.warn("Git", "Failed [\(elapsedMs)ms, exit \(exitCode)]: \(logLabel) | Err: \(errStr.prefix(200))")
-                    }
-
-                    continuation.resume(returning: Result(
-                        exitCode: exitCode,
-                        stdout: outStr,
-                        stderr: errStr
-                    ))
-                }
-
-                stdoutPipe.fileHandleForReading.readabilityHandler = { handle in
-                    let chunk = handle.availableData
-                    if !chunk.isEmpty { stdoutBuf.append(chunk) }
-                }
-                stderrPipe.fileHandleForReading.readabilityHandler = { handle in
-                    let chunk = handle.availableData
-                    if !chunk.isEmpty { stderrBuf.append(chunk) }
                 }
 
                 process.terminationHandler = { proc in
@@ -279,8 +312,22 @@ actor GitRunner {
                         overrideErr = nil
                     }
                     let code: Int32 = (state.didTimeOut || state.didCancel) && proc.terminationStatus == 0 ? -1 : proc.terminationStatus
-                    finishIfNeeded(code, overrideErr)
+
+                    let complete = {
+                        finishIfNeeded(code, overrideErr)
+                    }
+                    // Allow short window for pipe EOF; orphaned grandchildren must not hang completion.
+                    let deadline = DispatchTime.now() + .milliseconds(100)
+                    let drainGrace = DispatchWorkItem { complete() }
+                    ioQueue.asyncAfter(deadline: deadline, execute: drainGrace)
+                    pipeGroup.notify(queue: ioQueue) {
+                        drainGrace.cancel()
+                        complete()
+                    }
                 }
+
+                stdoutSource.resume()
+                stderrSource.resume()
 
                 do {
                     try process.run()
@@ -306,22 +353,112 @@ actor GitRunner {
         }
     }
 
-    nonisolated private static func drainNonBlocking(handle: FileHandle, into buffer: OutputBuffer) {
+    nonisolated private static func makePipeReadSource(
+        handle: FileHandle,
+        queue: DispatchQueue,
+        group: DispatchGroup,
+        buffer: OutputBuffer
+    ) -> DispatchSourceRead {
         let fd = handle.fileDescriptor
-        guard fd >= 0 else { return }
-        let currentFlags = fcntl(fd, F_GETFL)
-        if currentFlags != -1 {
-            _ = fcntl(fd, F_SETFL, currentFlags | O_NONBLOCK)
-        }
-        var chunk = [UInt8](repeating: 0, count: 16_384)
-        while true {
-            let count = Darwin.read(fd, &chunk, chunk.count)
-            if count > 0 {
-                buffer.append(Data(chunk.prefix(count)))
-            } else {
-                break
+        if fd >= 0 {
+            let flags = fcntl(fd, F_GETFL)
+            if flags != -1 {
+                _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
             }
         }
+        group.enter()
+        let source = DispatchSource.makeReadSource(fileDescriptor: max(fd, 0), queue: queue)
+        var scratch = [UInt8](repeating: 0, count: 16_384)
+        var didClose = false
+
+        source.setEventHandler {
+            guard fd >= 0, !didClose else { return }
+            while true {
+                let count = Darwin.read(fd, &scratch, scratch.count)
+                if count > 0 {
+                    buffer.append(Data(scratch.prefix(count)))
+                } else if count < 0 && errno == EINTR {
+                    continue
+                } else if count < 0 && errno == EAGAIN {
+                    break
+                } else {
+                    source.cancel()
+                    break
+                }
+            }
+        }
+        source.setCancelHandler {
+            if !didClose {
+                didClose = true
+                if fd >= 0 {
+                    while true {
+                        let count = Darwin.read(fd, &scratch, scratch.count)
+                        if count > 0 {
+                            buffer.append(Data(scratch.prefix(count)))
+                        } else if count < 0 && errno == EINTR {
+                            continue
+                        } else {
+                            break
+                        }
+                    }
+                }
+                try? handle.close()
+                group.leave()
+            }
+        }
+        return source
+    }
+}
+
+private nonisolated final class MutationWaiter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<Bool, Never>?
+    private var resolved = false
+    private var cancelled = false
+
+    var isCancelled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return cancelled
+    }
+
+    func setContinuation(_ continuation: CheckedContinuation<Bool, Never>) {
+        lock.lock()
+        if resolved {
+            lock.unlock()
+            continuation.resume(returning: !cancelled)
+            return
+        }
+        self.continuation = continuation
+        lock.unlock()
+    }
+
+    func grantSlot() -> Bool {
+        lock.lock()
+        guard !cancelled, !resolved else {
+            lock.unlock()
+            return false
+        }
+        resolved = true
+        let cont = continuation
+        continuation = nil
+        lock.unlock()
+        cont?.resume(returning: true)
+        return true
+    }
+
+    func cancel() {
+        lock.lock()
+        guard !resolved else {
+            lock.unlock()
+            return
+        }
+        cancelled = true
+        resolved = true
+        let cont = continuation
+        continuation = nil
+        lock.unlock()
+        cont?.resume(returning: false)
     }
 }
 
@@ -434,15 +571,19 @@ private nonisolated final class ProcessExecutionState: @unchecked Sendable {
         }
         let proc = process
         let pid = proc?.processIdentifier ?? 0
+        // Capture child processes (e.g. ssh, git-remote-https) before parent terminates and reparents them.
+        let descendants = pid > 0 ? Self.collectDescendants(of: pid) : []
         if killWorkItem == nil && pid > 0 {
             let killItem = DispatchWorkItem { [weak self] in
                 guard let self else { return }
                 self.lock.lock()
                 let stillRunning = !self.finished
                 self.lock.unlock()
-                if stillRunning, pid > 0 {
-                    kill(pid, SIGKILL)
+                guard stillRunning else { return }
+                for childPid in descendants {
+                    kill(childPid, SIGKILL)
                 }
+                kill(pid, SIGKILL)
             }
             killWorkItem = killItem
             DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.5, execute: killItem)
@@ -457,9 +598,40 @@ private nonisolated final class ProcessExecutionState: @unchecked Sendable {
         }
         lock.unlock()
 
+        for childPid in descendants {
+            kill(childPid, SIGTERM)
+        }
         if let proc, proc.isRunning {
             proc.terminate()
         }
+    }
+
+    private static func collectDescendants(of rootPid: pid_t) -> [pid_t] {
+        var result: [pid_t] = []
+        var seen: Set<pid_t> = [rootPid]
+        var queue: [pid_t] = [rootPid]
+        var index = 0
+        let maxProcesses = 128
+
+        while index < queue.count && result.count < maxProcesses {
+            let parent = queue[index]
+            index += 1
+            let byteSize = proc_listchildpids(parent, nil, 0)
+            guard byteSize > 0 else { continue }
+            let capacity = Int(byteSize) / MemoryLayout<pid_t>.size
+            var children = [pid_t](repeating: 0, count: capacity)
+            let actualBytes = children.withUnsafeMutableBytes { buf in
+                proc_listchildpids(parent, buf.baseAddress, Int32(buf.count))
+            }
+            let count = min(capacity, Int(actualBytes) / MemoryLayout<pid_t>.size)
+            for child in children.prefix(count) where child > 0 && !seen.contains(child) {
+                seen.insert(child)
+                result.append(child)
+                queue.append(child)
+                if result.count >= maxProcesses { break }
+            }
+        }
+        return result
     }
 }
 

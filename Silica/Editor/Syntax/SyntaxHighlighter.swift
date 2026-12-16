@@ -11,6 +11,9 @@ final class SyntaxHighlighter {
     private let tokenizer: any SyntaxTokenizer
     private var pending: Task<Void, Never>?
     private var generation = 0
+    /// Whether text is being composed in some view of the text; the highlighter's
+    /// own view, when this isn't given.
+    var isComposing: (() -> Bool)?
 
     /// Above this many UTF-16 units, highlighting is skipped entirely.
     private static let maxLength = 2_000_000
@@ -31,6 +34,8 @@ final class SyntaxHighlighter {
     func highlightNow() {
         guard let storage = textView?.textStorage, storage.length <= Self.maxLength else { return }
         if storage.length <= Self.synchronousLength {
+            pending?.cancel()
+            pending = nil
             generation += 1
             apply(tokenizer.tokenize(snapshot(of: storage)))
         } else {
@@ -48,16 +53,25 @@ final class SyntaxHighlighter {
         let tokenizer = tokenizer
         pending?.cancel()
         pending = Task { [weak self] in
-            if delay > .zero {
-                try? await Task.sleep(for: delay)
+            do {
+                if delay > .zero {
+                    try await Task.sleep(for: delay)
+                }
+            } catch {
+                return
             }
             guard !Task.isCancelled, let self, let storage = self.textView?.textStorage,
                   storage.length <= Self.maxLength else { return }
 
             let text = self.snapshot(of: storage)
-            let tokens = await Task.detached(priority: .userInitiated) {
+            let tokenTask = Task.detached(priority: .userInitiated) {
                 tokenizer.tokenize(text)
-            }.value
+            }
+            let tokens = await withTaskCancellationHandler {
+                await tokenTask.value
+            } onCancel: {
+                tokenTask.cancel()
+            }
 
             guard !Task.isCancelled, expected == self.generation else { return }
             self.apply(tokens)
@@ -72,7 +86,7 @@ final class SyntaxHighlighter {
     private func apply(_ tokens: [SyntaxToken]) {
         guard let textView, let storage = textView.textStorage else { return }
         // Recoloring under in-progress IME composition would disturb the marked text.
-        if textView.hasMarkedText() {
+        if isComposing?() ?? textView.hasMarkedText() {
             schedule(after: Self.editDelay)
             return
         }

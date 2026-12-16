@@ -72,19 +72,31 @@ final class ProjectSearchModel {
             matchCount = 0
             isTruncated = false
             isSearching = false
+            collapsedFiles.removeAll()
             return
         }
         isSearching = true
         let root = rootURL
         let caseSensitive = isCaseSensitive
-        let overrides = unsavedTexts()
         task = Task { [weak self] in
-            try? await Task.sleep(for: delay)
-            guard !Task.isCancelled else { return }
-            let outcome = await Task.detached(priority: .userInitiated) {
-                ProjectSearch.run(root: root, query: query, caseSensitive: caseSensitive, overrides: overrides)
-            }.value
+            do {
+                if delay > .zero {
+                    try await Task.sleep(for: delay)
+                }
+            } catch {
+                return
+            }
             guard let self, !Task.isCancelled else { return }
+            let overrides = self.unsavedTexts()
+            let searchTask = Task.detached(priority: .userInitiated) {
+                ProjectSearch.run(root: root, query: query, caseSensitive: caseSensitive, overrides: overrides)
+            }
+            let outcome = await withTaskCancellationHandler {
+                await searchTask.value
+            } onCancel: {
+                searchTask.cancel()
+            }
+            guard !Task.isCancelled else { return }
             self.results = outcome.files
             self.matchCount = outcome.matchCount
             self.isTruncated = outcome.isTruncated

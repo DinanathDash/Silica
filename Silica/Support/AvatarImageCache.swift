@@ -10,9 +10,10 @@ final class AvatarImageCache {
     static let shared = AvatarImageCache()
 
     private let memoryCache = NSCache<NSString, NSImage>()
-    private var inFlight: [String: Task<NSImage?, Never>] = [:]
+    private var inFlight: [String: (task: Task<NSImage?, Never>, waiters: Int)] = [:]
     nonisolated private let diskCacheURL: URL
     private let maxDiskBytes: Int64 = 20 * 1024 * 1024 // 20 MB maximum disk cache
+    private let maxDownloadBytes = 5 * 1024 * 1024 // 5 MB max avatar download
     private let maxPixelDimension: CGFloat = 96
     nonisolated private let pruneLock = NSLock()
     nonisolated(unsafe) private var lastPruneTime: CFAbsoluteTime = 0
@@ -49,40 +50,65 @@ final class AvatarImageCache {
         }
 
         let urlString = url.absoluteString
-        if let ongoing = inFlight[urlString] {
-            return await ongoing.value
+        let task: Task<NSImage?, Never>
+        if var ongoing = inFlight[urlString] {
+            ongoing.waiters += 1
+            inFlight[urlString] = ongoing
+            task = ongoing.task
+        } else {
+            let newTask = Task<NSImage?, Never>.detached(priority: .userInitiated) { [weak self] in
+                guard let self, !Task.isCancelled else { return nil }
+                let path = self.fileURL(for: url)
+                if let data = try? Data(contentsOf: path), let img = NSImage(data: data) {
+                    try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: path.path)
+                    return img
+                }
+
+                var request = URLRequest(url: url)
+                request.timeoutInterval = 4
+                guard !Task.isCancelled,
+                      let (data, response) = try? await Self.session.data(for: request),
+                      !Task.isCancelled,
+                      data.count <= self.maxDownloadBytes,
+                      let http = response as? HTTPURLResponse,
+                      http.statusCode == 200,
+                      let processed = self.downscaleAndEncode(data: data) else {
+                    return nil
+                }
+
+                try? processed.jpegData.write(to: path, options: .atomic)
+                self.schedulePruneIfNeeded()
+                return processed.image
+            }
+            inFlight[urlString] = (newTask, 1)
+            task = newTask
         }
 
-        let task = Task<NSImage?, Never>.detached(priority: .userInitiated) { [weak self] in
-            guard let self else { return nil }
-            let path = self.fileURL(for: url)
-            if let data = try? Data(contentsOf: path), let img = NSImage(data: data) {
-                return img
+        let result = await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.releaseWaiter(for: urlString, task: task)
             }
-
-            var request = URLRequest(url: url)
-            request.timeoutInterval = 4
-            guard let (data, response) = try? await Self.session.data(for: request),
-                  let http = response as? HTTPURLResponse,
-                  http.statusCode == 200,
-                  let processed = self.downscaleAndEncode(data: data) else {
-                return nil
-            }
-
-            try? processed.jpegData.write(to: path, options: .atomic)
-            self.schedulePruneIfNeeded()
-            return processed.image
         }
-
-        inFlight[urlString] = task
-        defer { inFlight.removeValue(forKey: urlString) }
-        let result = await task.value
+        releaseWaiter(for: urlString, task: task)
 
         if let result {
             let cost = Int(result.size.width * result.size.height * 4)
             memoryCache.setObject(result, forKey: key, cost: cost)
         }
         return result
+    }
+
+    private func releaseWaiter(for key: String, task: Task<NSImage?, Never>) {
+        guard var entry = inFlight[key], entry.task == task else { return }
+        entry.waiters -= 1
+        if entry.waiters <= 0 {
+            inFlight.removeValue(forKey: key)
+            entry.task.cancel()
+        } else {
+            inFlight[key] = entry
+        }
     }
 
     /// Fast synchronous memory-only hit for author avatar
@@ -112,40 +138,51 @@ final class AvatarImageCache {
             return mem
         }
 
-        if let ongoing = inFlight[key] {
-            return await ongoing.value
-        }
-
-        let task = Task<NSImage?, Never>.detached(priority: .userInitiated) { [weak self] in
-            guard let self else { return nil }
-            let path = self.fileURL(for: key)
-            if let data = try? Data(contentsOf: path), let img = NSImage(data: data) {
-                return img
-            }
-
-            let candidates = await self.candidateAvatarURLs(
-                name: authorName,
-                email: authorEmail,
-                remoteHost: remoteHost,
-                remoteOriginURL: remoteOriginURL
-            )
-
-            for url in candidates {
-                if Task.isCancelled { return nil }
-                if let data = await self.fetchImageData(from: url),
-                   let processed = self.downscaleAndEncode(data: data) {
-                    try? processed.jpegData.write(to: path, options: .atomic)
-                    self.schedulePruneIfNeeded()
-                    return processed.image
+        let task: Task<NSImage?, Never>
+        if var ongoing = inFlight[key] {
+            ongoing.waiters += 1
+            inFlight[key] = ongoing
+            task = ongoing.task
+        } else {
+            let newTask = Task<NSImage?, Never>.detached(priority: .userInitiated) { [weak self] in
+                guard let self, !Task.isCancelled else { return nil }
+                let path = self.fileURL(for: key)
+                if let data = try? Data(contentsOf: path), let img = NSImage(data: data) {
+                    try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: path.path)
+                    return img
                 }
-            }
 
-            return nil
+                let candidates = await self.candidateAvatarURLs(
+                    name: authorName,
+                    email: authorEmail,
+                    remoteHost: remoteHost,
+                    remoteOriginURL: remoteOriginURL
+                )
+
+                for url in candidates {
+                    if Task.isCancelled { return nil }
+                    if let data = await self.fetchImageData(from: url),
+                       let processed = self.downscaleAndEncode(data: data) {
+                        try? processed.jpegData.write(to: path, options: .atomic)
+                        self.schedulePruneIfNeeded()
+                        return processed.image
+                    }
+                }
+
+                return nil
+            }
+            inFlight[key] = (newTask, 1)
+            task = newTask
         }
 
-        inFlight[key] = task
-        defer { inFlight.removeValue(forKey: key) }
-        let result = await task.value
+        let result = await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.releaseWaiter(for: key, task: task)
+            }
+        }
+        releaseWaiter(for: key, task: task)
 
         if let result {
             let cost = Int(result.size.width * result.size.height * 4)
@@ -194,14 +231,16 @@ final class AvatarImageCache {
                 glUsername = cleanName
             }
 
-            if let username = glUsername, !username.isEmpty,
+            if !Task.isCancelled,
+               let username = glUsername, !username.isEmpty,
                let apiURL = URL(string: "https://\(gitlabHost)/api/v4/users?username=\(username.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? username)") {
                 if let avatar = await fetchGitLabAvatarFromJSON(apiURL: apiURL) {
                     candidates.append(avatar)
                 }
             }
 
-            if !cleanEmail.isEmpty,
+            if !Task.isCancelled,
+               !cleanEmail.isEmpty,
                let apiURL = URL(string: "https://\(gitlabHost)/api/v4/avatar?email=\(cleanEmail.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? cleanEmail)&size=96") {
                 if let avatar = await fetchGitLabAvatarFromJSON(apiURL: apiURL) {
                     candidates.append(avatar)
@@ -274,6 +313,7 @@ final class AvatarImageCache {
         var req = URLRequest(url: apiURL)
         req.timeoutInterval = 3
         guard let (data, resp) = try? await Self.session.data(for: req),
+              data.count <= 1_048_576,
               let http = resp as? HTTPURLResponse, http.statusCode == 200 else {
             return nil
         }
@@ -295,6 +335,7 @@ final class AvatarImageCache {
         var req = URLRequest(url: url)
         req.timeoutInterval = 3
         guard let (data, resp) = try? await Self.session.data(for: req),
+              data.count <= maxDownloadBytes,
               let http = resp as? HTTPURLResponse,
               http.statusCode == 200,
               let mime = http.mimeType?.lowercased(),

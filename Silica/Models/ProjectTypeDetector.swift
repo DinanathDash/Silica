@@ -66,42 +66,82 @@ enum ProjectIcon: Hashable, Sendable, Codable {
     }
 }
 
-/// Detects the repository or project logo image so that Silica can display
-/// the real project logo (like Athas) instead of a generic folder mark.
-/// If no logo image is found in the project, it returns nil so that the generic folder is used.
+/// Detects the repository or project logo image off the main actor so that Silica can display
+/// the real project logo instead of a generic folder mark without stalling rendering.
 @MainActor
+@Observable
 final class ProjectTypeDetector {
-    private static var cache: [URL: ProjectIcon?] = [:]
+    static let shared = ProjectTypeDetector()
 
-    /// Resolves the logo image for a project root directory.
-    /// Returns nil if no project logo image is found (falling back to generic folder).
+    private var cache: [URL: ProjectIcon?] = [:]
+    @ObservationIgnored private var inFlightTasks: [URL: Task<Void, Never>] = [:]
+    @ObservationIgnored private static let imageCache: NSCache<NSString, NSImage> = {
+        let cache = NSCache<NSString, NSImage>()
+        cache.countLimit = 64
+        return cache
+    }()
+
+    private init() {}
+
+    /// Returns any already-resolved logo image immediately and triggers background detection if uncached.
     static func detectIcon(at directoryURL: URL) -> ProjectIcon? {
+        shared.detectIcon(at: directoryURL)
+    }
+
+    private func detectIcon(at directoryURL: URL) -> ProjectIcon? {
         let standardized = directoryURL.standardizedFileURL
         if let cached = cache[standardized] {
             return cached
         }
+        if inFlightTasks[standardized] == nil {
+            let task = Task { @MainActor [weak self] in
+                let resolveTask = Task.detached(priority: .utility) {
+                    await Self.resolveIcon(at: standardized)
+                }
+                let icon = await withTaskCancellationHandler {
+                    await resolveTask.value
+                } onCancel: {
+                    resolveTask.cancel()
+                }
+                guard let self, !Task.isCancelled else { return }
+                self.inFlightTasks.removeValue(forKey: standardized)
+                self.cache[standardized] = .some(icon)
+            }
+            inFlightTasks[standardized] = task
+        }
+        return nil
+    }
 
-        let icon = resolveIcon(at: standardized)
-        cache[standardized] = icon
-        return icon
+    static func cachedImage(at path: String) -> NSImage? {
+        let key = path as NSString
+        if let cached = imageCache.object(forKey: key) {
+            return cached
+        }
+        guard let image = NSImage(contentsOfFile: path) else { return nil }
+        imageCache.setObject(image, forKey: key)
+        return image
     }
 
     /// Clears the detection cache (e.g., if files in the workspace change).
     static func invalidateCache(for directoryURL: URL? = nil) {
         if let directoryURL {
-            cache.removeValue(forKey: directoryURL.standardizedFileURL)
+            let standardized = directoryURL.standardizedFileURL
+            shared.inFlightTasks[standardized]?.cancel()
+            shared.inFlightTasks.removeValue(forKey: standardized)
+            shared.cache.removeValue(forKey: standardized)
         } else {
-            cache.removeAll()
+            for task in shared.inFlightTasks.values { task.cancel() }
+            shared.inFlightTasks.removeAll()
+            shared.cache.removeAll()
         }
     }
 
-    private static func resolveIcon(at url: URL) -> ProjectIcon? {
+    nonisolated private static func resolveIcon(at url: URL) async -> ProjectIcon? {
         let fm = FileManager.default
         let repoName = url.lastPathComponent.lowercased()
 
         // 1. Direct candidate logo/icon files in repository (including repo name and favicon variations)
         let directCandidates = [
-            // Standard docs / github / brand paths
             "docs/icon.png",
             "docs/logo.png",
             "docs/droppy-logo.png",
@@ -115,14 +155,12 @@ final class ProjectTypeDetector {
             "assets/brand/logo.png",
             "public/icon.png",
             "public/logo.png",
-            // Favicons
             "public/favicon.png",
             "public/favicon.ico",
             "public/favicon.svg",
             "favicon.png",
             "favicon.ico",
             "favicon.svg",
-            // Repo-named images in root and common subfolders
             "\(repoName).png",
             "\(repoName)-logo.png",
             "\(repoName)_logo.png",
@@ -135,33 +173,33 @@ final class ProjectTypeDetector {
             "assets/\(repoName)-logo.png"
         ]
         for candidate in directCandidates {
+            if Task.isCancelled { return nil }
             let candidateURL = url.appendingPathComponent(candidate)
             if fm.fileExists(atPath: candidateURL.path) {
                 return .image(candidateURL.path)
             }
         }
 
-        // 2. Fast search for Apple .icon bundles (Icon Composer), .appiconset, or .icns
-        if let iconBundle = findIconBundle(at: url, fm: fm) {
+        // 2. Search for Apple .icon bundles (Icon Composer), .appiconset, or .icns off the main thread
+        if let iconBundle = await findIconBundle(at: url, fm: fm) {
             return .image(iconBundle)
         }
 
-        // 3. Search for .appiconset, .icns, or logo imageset in xcassets
         if let iconAsset = findAppIconAsset(at: url, fm: fm) {
             return .image(iconAsset)
         }
 
-        // No logo image found: return nil so generic folder icon is used
         return nil
     }
 
-    private static func findIconBundle(at rootURL: URL, fm: FileManager) -> String? {
+    nonisolated private static func findIconBundle(at rootURL: URL, fm: FileManager) async -> String? {
         let enumerator = fm.enumerator(
             at: rootURL,
             includingPropertiesForKeys: [.isDirectoryKey],
             options: [.skipsHiddenFiles, .skipsPackageDescendants]
         )
         while let fileURL = enumerator?.nextObject() as? URL {
+            if Task.isCancelled { return nil }
             let relativePath = fileURL.path.replacingOccurrences(of: rootURL.path, with: "")
             let components = relativePath.split(separator: "/")
             if components.count > 5 {
@@ -175,7 +213,7 @@ final class ProjectTypeDetector {
 
             if fileURL.pathExtension == "icon" {
                 enumerator?.skipDescendants()
-                if let rendered = renderedThumbnailPath(for: fileURL) {
+                if let rendered = await renderedThumbnailPath(for: fileURL) {
                     return rendered
                 }
                 let assetsURL = fileURL.appendingPathComponent("Assets")
@@ -195,8 +233,8 @@ final class ProjectTypeDetector {
         return nil
     }
 
-    /// Renders an Apple Icon Composer (.icon) bundle to a cached high-resolution PNG using QuickLook.
-    private static func renderedThumbnailPath(for iconBundleURL: URL) -> String? {
+    /// Renders an Apple Icon Composer (.icon) bundle to a cached PNG using QuickLook asynchronously.
+    nonisolated private static func renderedThumbnailPath(for iconBundleURL: URL) async -> String? {
         guard let cacheDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
             .appendingPathComponent("com.silica.project-icons", isDirectory: true) else {
             return nil
@@ -208,30 +246,25 @@ final class ProjectTypeDetector {
             return cachedFile.path
         }
         let req = QLThumbnailGenerator.Request(fileAt: iconBundleURL, size: CGSize(width: 256, height: 256), scale: 2.0, representationTypes: .thumbnail)
-        let sema = DispatchSemaphore(value: 0)
-        var generatedImage: NSImage?
-        QLThumbnailGenerator.shared.generateRepresentations(for: req) { rep, _, _ in
-            if let rep { generatedImage = rep.nsImage }
-            sema.signal()
+        let rep = try? await QLThumbnailGenerator.shared.generateBestRepresentation(for: req)
+        guard !Task.isCancelled, let generatedImage = rep?.nsImage,
+              let tiff = generatedImage.tiffRepresentation,
+              let bitmap = NSBitmapImageRep(data: tiff),
+              let png = bitmap.representation(using: .png, properties: [:]) else {
+            return nil
         }
-        _ = sema.wait(timeout: .now() + 0.8)
-        if let generatedImage,
-           let tiff = generatedImage.tiffRepresentation,
-           let bitmap = NSBitmapImageRep(data: tiff),
-           let png = bitmap.representation(using: .png, properties: [:]) {
-            try? png.write(to: cachedFile)
-            return cachedFile.path
-        }
-        return nil
+        try? png.write(to: cachedFile)
+        return cachedFile.path
     }
 
-    private static func findAppIconAsset(at rootURL: URL, fm: FileManager) -> String? {
+    nonisolated private static func findAppIconAsset(at rootURL: URL, fm: FileManager) -> String? {
         let enumerator = fm.enumerator(
             at: rootURL,
             includingPropertiesForKeys: [.isDirectoryKey],
             options: [.skipsHiddenFiles, .skipsPackageDescendants]
         )
         while let fileURL = enumerator?.nextObject() as? URL {
+            if Task.isCancelled { return nil }
             let relativePath = fileURL.path.replacingOccurrences(of: rootURL.path, with: "")
             let components = relativePath.split(separator: "/")
             if components.count > 5 {
@@ -301,7 +334,7 @@ struct ProjectIconMark: View {
                 Text(verbatim: emoji)
                     .font(.system(size: size * 0.82))
                     .frame(width: size, height: size, alignment: .center)
-            } else if let path = icon?.imagePath, let nsImage = NSImage(contentsOfFile: path) {
+            } else if let path = icon?.imagePath, let nsImage = ProjectTypeDetector.cachedImage(at: path) {
                 Image(nsImage: nsImage)
                     .resizable()
                     .aspectRatio(contentMode: .fit)

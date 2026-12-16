@@ -162,15 +162,6 @@ struct GitDiffView: View {
                 scheduleLiveReload()
             }
         }
-        .onReceive(NotificationCenter.default.publisher(for: NSText.didChangeNotification)) { note in
-            guard diff.commitHash == nil && diff.compareBranch == nil else { return }
-            // Only reload if the text change occurred in this specific file's buffer
-            if let textView = note.object as? NSTextView,
-               let buffer = workspace.buffers[diff.fileURL],
-               buffer.textController?.textView === textView {
-                scheduleLiveReload()
-            }
-        }
         .onChange(of: model.statusVersion) { _, _ in
             guard diff.commitHash == nil && diff.compareBranch == nil else { return }
             scheduleLiveReload()
@@ -641,9 +632,13 @@ struct GitDiffView: View {
 
     private func scheduleLiveReload() {
         liveUpdateTask?.cancel()
-        model.diffCache[diff.cacheKey] = nil
+        model.invalidateDiffCache(key: diff.cacheKey)
         liveUpdateTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 300_000_000)
+            do {
+                try await Task.sleep(for: .milliseconds(300))
+            } catch {
+                return
+            }
             guard !Task.isCancelled else { return }
             await loadDiff()
         }
@@ -672,12 +667,19 @@ struct GitDiffView: View {
         } else {
             raw = await model.diffForFile(in: diff.commitHash, relativePath: diff.relativePath)
         }
+        guard !Task.isCancelled else { return }
 
         let fallback = diff.relativePath
         let theme = settings.syntaxTheme
-        let result = await Task.detached(priority: .userInitiated) { () -> (groups: [DiffFileGroup], adds: Int, dels: Int) in
+        let parseTask = Task.detached(priority: .userInitiated) { () -> (groups: [DiffFileGroup], adds: Int, dels: Int) in
             Self.parseUnifiedDiff(raw: raw, fallbackPath: fallback, theme: theme)
-        }.value
+        }
+        let result = await withTaskCancellationHandler {
+            await parseTask.value
+        } onCancel: {
+            parseTask.cancel()
+        }
+        guard !Task.isCancelled else { return }
 
         self.fileGroups = result.groups
         self.totalAdditions = result.adds
@@ -689,6 +691,7 @@ struct GitDiffView: View {
     }
 
     nonisolated static func parseUnifiedDiff(raw: String, fallbackPath: String, theme: SyntaxTheme) -> (groups: [DiffFileGroup], adds: Int, dels: Int) {
+        let maxParsedLines = 20_000
         var groups: [DiffFileGroup] = []
         var totalAdds = 0
         var totalDels = 0
@@ -705,6 +708,7 @@ struct GitDiffView: View {
         var newLineCounter = 0
         var inHunk = false
         var hasSeenDiffHeader = false
+        var wasCancelled = false
 
         func flushCurrentGroup() {
             guard !currentLines.isEmpty || hasSeenDiffHeader else { return }
@@ -713,8 +717,7 @@ struct GitDiffView: View {
             let components = trimmedPath.split(separator: "/")
             let fileName = components.last.map(String.init) ?? trimmedPath
             let dirPath = components.dropLast().joined(separator: "/")
-            let lang = SyntaxLanguage(url: URL(filePath: trimmedPath))
-            currentLanguage = lang
+            let lang = currentLanguage ?? SyntaxLanguage(url: URL(filePath: trimmedPath))
 
             groups.append(DiffFileGroup(
                 id: trimmedPath + "_\(groups.count)",
@@ -736,7 +739,12 @@ struct GitDiffView: View {
         }
 
         raw.enumerateLines { line, stop in
-            if groups.count >= 200 && line.hasPrefix("diff --git") {
+            if Task.isCancelled {
+                wasCancelled = true
+                stop = true
+                return
+            }
+            if lineIndex >= maxParsedLines || (groups.count >= 200 && line.hasPrefix("diff --git")) {
                 stop = true
                 return
             }
@@ -754,6 +762,7 @@ struct GitDiffView: View {
                         newPart = String(newPart.dropFirst().dropLast())
                     }
                     currentPath = newPart
+                    currentLanguage = SyntaxLanguage(url: URL(filePath: newPart))
                 }
                 return
             }
@@ -784,6 +793,7 @@ struct GitDiffView: View {
                     if path.hasPrefix("b/") { path = String(path.dropFirst(2)) }
                     if path.hasPrefix("\"") && path.hasSuffix("\"") { path = String(path.dropFirst().dropLast()) }
                     currentPath = path
+                    currentLanguage = SyntaxLanguage(url: URL(filePath: path))
                 }
                 return
             }
@@ -836,6 +846,7 @@ struct GitDiffView: View {
             }
         }
 
+        if wasCancelled { return ([], 0, 0) }
         flushCurrentGroup()
 
         return (groups, totalAdds, totalDels)

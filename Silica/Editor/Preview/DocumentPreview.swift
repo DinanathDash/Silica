@@ -89,6 +89,7 @@ final class DocumentPreview: NSObject, WKNavigationDelegate {
     }
 
     deinit {
+        renderTask?.cancel()
         NotificationCenter.default.removeObserver(self)
         webView.navigationDelegate = nil
         webView.stopLoading()
@@ -142,8 +143,11 @@ final class DocumentPreview: NSObject, WKNavigationDelegate {
 
     /// Swaps in the new code colors without reloading, so the scroll position stays.
     @objc private func syntaxThemeDidChange() {
-        guard let data = try? JSONEncoder().encode(Self.css), let css = String(data: data, encoding: .utf8) else { return }
-        webView.evaluateJavaScript("{ const style = document.querySelector('head > style'); if (style) style.textContent = \(css); }", in: nil, in: .defaultClient) { _ in }
+        let escaped = Self.css
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "`", with: "\\`")
+            .replacingOccurrences(of: "${", with: "\\${")
+        webView.evaluateJavaScript("{ const style = document.querySelector('head > style'); if (style) style.textContent = `\(escaped)`; }", in: nil, in: .defaultClient) { _ in }
     }
 
     /// Renders the file's `text` and, once loaded, scrolls to the block nearest `line`.
@@ -157,9 +161,14 @@ final class DocumentPreview: NSObject, WKNavigationDelegate {
         // call takes over from one that is still rendering.
         renderTask?.cancel()
         renderTask = Task { [weak self, format] in
-            let body = await Task.detached(priority: .userInitiated) {
+            let render = Task.detached(priority: .userInitiated) {
                 format.html(for: text)
-            }.value
+            }
+            let body = await withTaskCancellationHandler {
+                await render.value
+            } onCancel: {
+                render.cancel()
+            }
             guard let self, !Task.isCancelled else { return }
             // Set with the load it belongs to, not before: a page still loading from
             // an earlier call would take it when it finishes.
@@ -572,6 +581,11 @@ private final class LocalFileSchemeHandler: NSObject, WKURLSchemeHandler {
 /// Hosts a buffer's preview web view in the editor card.
 struct PreviewHost: NSViewRepresentable {
     let preview: DocumentPreview
+    /// Whether the preview takes the keyboard when it's put in the card: not in a
+    /// pane that isn't the focused one.
+    var takesFocus = true
+    /// Whether this card is still the one showing the preview; see `TextViewHost`.
+    var isCurrent: () -> Bool = { true }
 
     func makeNSView(context: Context) -> NSView {
         let container = NSView()
@@ -580,7 +594,7 @@ struct PreviewHost: NSViewRepresentable {
     }
 
     func updateNSView(_ container: NSView, context: Context) {
-        if preview.webView.superview !== container {
+        if preview.webView.superview !== container, isCurrent() {
             container.subviews.forEach { $0.removeFromSuperview() }
             attach(to: container)
         }
@@ -592,5 +606,9 @@ struct PreviewHost: NSViewRepresentable {
         webView.frame = container.bounds
         webView.autoresizingMask = [.width, .height]
         container.addSubview(webView)
+        guard takesFocus else { return }
+        DispatchQueue.main.async {
+            webView.window?.makeFirstResponder(webView)
+        }
     }
 }

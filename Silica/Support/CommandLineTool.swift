@@ -100,66 +100,142 @@ enum CommandLineTool {
         let errors = Pipe()
         process.standardOutput = FileHandle.nullDevice
         process.standardError = errors
+        process.standardInput = FileHandle.nullDevice
 
         let buffer = LockedDataBuffer()
-        let finishLock = NSLock()
+        let stateLock = NSLock()
         var didResume = false
+        var didCancel = false
+        var killWorkItem: DispatchWorkItem?
 
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
+                let ioQueue = DispatchQueue(label: "com.hieudinh.Silica.clitool.io", qos: .utility)
+                let pipeGroup = DispatchGroup()
+                let errorHandle = errors.fileHandleForReading
+                let fd = errorHandle.fileDescriptor
+                if fd >= 0 {
+                    let flags = fcntl(fd, F_GETFL)
+                    if flags != -1 { _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK) }
+                }
+                pipeGroup.enter()
+                let readSource = DispatchSource.makeReadSource(fileDescriptor: max(fd, 0), queue: ioQueue)
+                var scratch = [UInt8](repeating: 0, count: 4096)
+                var didClose = false
+
+                readSource.setEventHandler {
+                    guard fd >= 0, !didClose else { return }
+                    while true {
+                        let count = Darwin.read(fd, &scratch, scratch.count)
+                        if count > 0 {
+                            buffer.append(Data(scratch.prefix(count)))
+                        } else if count < 0 && errno == EINTR {
+                            continue
+                        } else if count < 0 && errno == EAGAIN {
+                            break
+                        } else {
+                            readSource.cancel()
+                            break
+                        }
+                    }
+                }
+                readSource.setCancelHandler {
+                    if !didClose {
+                        didClose = true
+                        if fd >= 0 {
+                            while true {
+                                let count = Darwin.read(fd, &scratch, scratch.count)
+                                if count > 0 {
+                                    buffer.append(Data(scratch.prefix(count)))
+                                } else if count < 0 && errno == EINTR {
+                                    continue
+                                } else {
+                                    break
+                                }
+                            }
+                        }
+                        try? errorHandle.close()
+                        pipeGroup.leave()
+                    }
+                }
+
                 @Sendable func finish(_ outcome: AdministratorOutcome) {
-                    finishLock.lock()
+                    stateLock.lock()
                     guard !didResume else {
-                        finishLock.unlock()
+                        stateLock.unlock()
                         return
                     }
                     didResume = true
-                    finishLock.unlock()
+                    let killItem = killWorkItem
+                    killWorkItem = nil
+                    stateLock.unlock()
+                    killItem?.cancel()
 
-                    errors.fileHandleForReading.readabilityHandler = nil
-                    try? errors.fileHandleForReading.close()
-                    continuation.resume(returning: outcome)
-                }
-
-                errors.fileHandleForReading.readabilityHandler = { handle in
-                    let chunk = handle.availableData
-                    if !chunk.isEmpty { buffer.append(chunk) }
+                    readSource.cancel()
+                    ioQueue.async {
+                        continuation.resume(returning: outcome)
+                    }
                 }
 
                 process.terminationHandler = { proc in
-                    errors.fileHandleForReading.readabilityHandler = nil
-                    let fd = errors.fileHandleForReading.fileDescriptor
-                    if fd >= 0 {
-                        let flags = fcntl(fd, F_GETFL)
-                        if flags != -1 { _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK) }
-                        var chunk = [UInt8](repeating: 0, count: 4096)
-                        while true {
-                            let count = Darwin.read(fd, &chunk, chunk.count)
-                            if count > 0 { buffer.append(Data(chunk.prefix(count))) } else { break }
+                    let resolveOutcome: @Sendable () -> Void = {
+                        stateLock.lock()
+                        let cancelled = didCancel || Task.isCancelled
+                        stateLock.unlock()
+                        if proc.terminationStatus == 0 && !cancelled {
+                            finish(.linked)
+                            return
                         }
+                        let message = buffer.utf8String()
+                        // -128 is AppleScript's "User canceled": the prompt was dismissed.
+                        finish(message.contains("-128") || cancelled ? .cancelled : .failed)
                     }
-
-                    if proc.terminationStatus == 0 {
-                        finish(.linked)
-                        return
+                    let grace = DispatchWorkItem { resolveOutcome() }
+                    ioQueue.asyncAfter(deadline: .now() + .milliseconds(100), execute: grace)
+                    pipeGroup.notify(queue: ioQueue) {
+                        grace.cancel()
+                        resolveOutcome()
                     }
-                    let message = buffer.utf8String()
-                    // -128 is AppleScript's "User canceled": the prompt was dismissed.
-                    finish(message.contains("-128") || Task.isCancelled ? .cancelled : .failed)
                 }
+
+                readSource.resume()
 
                 do {
                     try process.run()
                 } catch {
                     finish(.failed)
+                    return
                 }
 
-                if Task.isCancelled, process.isRunning {
-                    process.terminate()
+                if Task.isCancelled {
+                    stateLock.lock()
+                    didCancel = true
+                    let shouldTerminate = !didResume && process.isRunning
+                    stateLock.unlock()
+                    if shouldTerminate { process.terminate() }
                 }
             }
         } onCancel: {
-            if process.isRunning {
+            stateLock.lock()
+            guard !didResume else {
+                stateLock.unlock()
+                return
+            }
+            didCancel = true
+            let pid = process.processIdentifier
+            if killWorkItem == nil && pid > 0 {
+                let item = DispatchWorkItem {
+                    stateLock.lock()
+                    let running = !didResume
+                    stateLock.unlock()
+                    if running { kill(pid, SIGKILL) }
+                }
+                killWorkItem = item
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.5, execute: item)
+            }
+            let running = process.isRunning
+            stateLock.unlock()
+            if running {
                 process.terminate()
             }
         }

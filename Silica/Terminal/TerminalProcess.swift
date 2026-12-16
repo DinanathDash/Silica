@@ -34,12 +34,15 @@ nonisolated final class TerminalProcess: @unchecked Sendable {
     private let exitSource: DispatchSourceProcess
 
     private let lock = NSLock()
+    private let fdLock = NSLock()
     // Guarded by `lock`.
     private var pending = Data()
     private var isDrainScheduled = false
     private var isReadSuspended = false
     private var isClosed = false
     private var isTerminated = false
+    // Guarded by `fdLock`.
+    private var isDescriptorClosed = false
     // Used on `ioQueue` only.
     private var didReap = false
     private var readBuffer = [UInt8](repeating: 0, count: 1 << 16)
@@ -143,8 +146,14 @@ nonisolated final class TerminalProcess: @unchecked Sendable {
 
         readSource.setEventHandler { [weak self] in self?.readAvailable() }
         // The descriptor closes once nothing reads it, and behind any write under way.
-        readSource.setCancelHandler { [writeQueue] in
-            writeQueue.async { close(master) }
+        readSource.setCancelHandler { [writeQueue, fdLock] in
+            writeQueue.async {
+                fdLock.lock()
+                defer { fdLock.unlock() }
+                guard !self.isDescriptorClosed else { return }
+                self.isDescriptorClosed = true
+                close(master)
+            }
         }
         // Holding `self` keeps the process around until the shell has been reaped,
         // whatever becomes of the terminal; cancelling the source lets go again.
@@ -165,13 +174,18 @@ nonisolated final class TerminalProcess: @unchecked Sendable {
             data.withUnsafeBytes { bytes in
                 var offset = 0
                 while offset < bytes.count {
-                    guard !closed else { return }
+                    fdLock.lock()
+                    if closed || isDescriptorClosed {
+                        fdLock.unlock()
+                        return
+                    }
                     let written = Darwin.write(master, bytes.baseAddress! + offset, bytes.count - offset)
+                    fdLock.unlock()
                     if written > 0 {
                         offset += written
                     } else if written < 0, errno == EAGAIN {
-                        // The shell isn't reading: wait for room, but not so long
-                        // that closing the terminal has to wait too.
+                        // The shell isn't reading: wait for room without holding fdLock.
+                        guard !closed else { return }
                         var descriptor = pollfd(fd: master, events: Int16(POLLOUT), revents: 0)
                         poll(&descriptor, 1, 100)
                     } else if written < 0, errno == EINTR {
@@ -187,7 +201,9 @@ nonisolated final class TerminalProcess: @unchecked Sendable {
     /// Tells the shell, and whatever runs in it, the terminal's new size.
     func resize(to size: Size) {
         writeQueue.async { [self] in
-            guard !closed else { return }
+            fdLock.lock()
+            defer { fdLock.unlock() }
+            guard !closed, !isDescriptorClosed else { return }
             var windowSize = winsize(ws_row: size.rows, ws_col: size.columns, ws_xpixel: size.pixelWidth, ws_ypixel: size.pixelHeight)
             _ = ioctl(master, Self.setWindowSize, &windowSize)
         }
@@ -196,8 +212,10 @@ nonisolated final class TerminalProcess: @unchecked Sendable {
     /// The folder the program in front is working in: the shell's after a `cd`, or
     /// that of what the shell is running.
     var currentDirectory: URL? {
-        guard !closed else { return nil }
-        for process in [tcgetpgrp(master), pid] where process > 0 {
+        fdLock.lock()
+        let foregroundPid: pid_t = (!closed && !isDescriptorClosed) ? tcgetpgrp(master) : -1
+        fdLock.unlock()
+        for process in [foregroundPid, pid] where process > 0 {
             var info = proc_vnodepathinfo()
             let size = Int32(MemoryLayout<proc_vnodepathinfo>.size)
             guard proc_pidinfo(process, PROC_PIDVNODEPATHINFO, 0, &info, size) == size else { continue }
@@ -217,20 +235,25 @@ nonisolated final class TerminalProcess: @unchecked Sendable {
         lock.unlock()
         closeMaster()
         // Closing the terminal hangs up on whatever runs in the foreground; the
-        // shell is told directly too. On the queue that reaps it, so the signal
-        // can't reach another process that was given the same id since.
+        // session/process group is told directly too on the queue that reaps it.
         ioQueue.async { [self] in
             guard !didReap else { return }
-            kill(pid, SIGCONT)
-            kill(pid, SIGHUP)
+            Self.signalProcessGroupOrPid(pid, signal: SIGCONT)
+            Self.signalProcessGroupOrPid(pid, signal: SIGHUP)
             ioQueue.asyncAfter(deadline: .now() + 1.0) { [self] in
                 guard !didReap else { return }
-                kill(pid, SIGTERM)
+                Self.signalProcessGroupOrPid(pid, signal: SIGTERM)
                 ioQueue.asyncAfter(deadline: .now() + 1.0) { [self] in
                     guard !didReap else { return }
-                    kill(pid, SIGKILL)
+                    Self.signalProcessGroupOrPid(pid, signal: SIGKILL)
                 }
             }
+        }
+    }
+
+    private static func signalProcessGroupOrPid(_ pid: pid_t, signal sig: Int32) {
+        if kill(-pid, sig) != 0 && errno == ESRCH {
+            kill(pid, sig)
         }
     }
 
@@ -259,15 +282,18 @@ nonisolated final class TerminalProcess: @unchecked Sendable {
         var chunk = Data()
         var reachedEnd = false
         while chunk.count < Self.highWaterMark {
-            let count = read(master, &readBuffer, readBuffer.count)
+            fdLock.lock()
+            let count = isDescriptorClosed ? 0 : read(master, &readBuffer, readBuffer.count)
+            let readErrno = errno
+            fdLock.unlock()
             if count > 0 {
                 chunk.append(readBuffer, count: count)
-            } else if count < 0, errno == EINTR {
+            } else if count < 0, readErrno == EINTR {
                 continue
             } else {
                 // Nothing more for now (EAGAIN), or every process that had the
                 // terminal open is gone.
-                reachedEnd = !(count < 0 && errno == EAGAIN)
+                reachedEnd = !(count < 0 && readErrno == EAGAIN)
                 break
             }
         }

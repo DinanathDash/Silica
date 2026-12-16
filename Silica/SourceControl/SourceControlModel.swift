@@ -87,11 +87,14 @@ final class SourceControlModel {
         }
     }
 
+    func invalidateDiffCache(key: String) {
+        diffCache.removeValue(forKey: key)
+        diffCacheOrder.removeAll { $0 == key }
+    }
+
     func invalidateDiffCache(for relativePath: String? = nil) {
         if let relativePath {
-            let key = "working_\(relativePath)"
-            diffCache.removeValue(forKey: key)
-            diffCacheOrder.removeAll { $0 == key }
+            invalidateDiffCache(key: "working_\(relativePath)")
         } else {
             diffCache = diffCache.filter { !$0.key.hasPrefix("working_") }
             diffCacheOrder.removeAll { $0.hasPrefix("working_") }
@@ -178,10 +181,11 @@ final class SourceControlModel {
         isGitRepository = true
 
         // Resolve current branch first so historyBranch can target it immediately, while other reads run in parallel.
+        let repoPrefix = GitRepository.locate(containing: rootURL)?.prefix ?? ""
         async let remoteTask = runner.run(arguments: ["config", "--get", "remote.origin.url"], in: rootURL)
-        async let statusTask = runner.run(arguments: ["status", "--porcelain=v1", "-uall"], in: rootURL)
-        async let numstatTask = runner.run(arguments: ["diff", "--numstat"], in: rootURL)
-        async let cachedNumstatTask = runner.run(arguments: ["diff", "--cached", "--numstat"], in: rootURL)
+        async let statusTask = runner.run(arguments: ["-c", "core.quotepath=false", "status", "--porcelain=v1", "-uall", "--", "."], in: rootURL)
+        async let numstatTask = runner.run(arguments: ["diff", "--relative", "--numstat"], in: rootURL)
+        async let cachedNumstatTask = runner.run(arguments: ["diff", "--cached", "--relative", "--numstat"], in: rootURL)
         async let branchesTask = runner.run(arguments: ["branch", "-a", "--format=%(HEAD) %(refname) %(refname:short)"], in: rootURL)
         async let stashTask = runner.run(arguments: ["stash", "list"], in: rootURL)
 
@@ -205,7 +209,8 @@ final class SourceControlModel {
             await applyStatusResults(
                 statusResult: statusResult,
                 numstatResult: numstatResult,
-                cachedNumstatResult: cachedNumstatResult
+                cachedNumstatResult: cachedNumstatResult,
+                repoPrefix: repoPrefix
             )
         }
         applyBranchesResult(branchesResult)
@@ -215,11 +220,12 @@ final class SourceControlModel {
     // MARK: - Status & Diff Stats
 
     private func loadStatus() async {
+        let repoPrefix = GitRepository.locate(containing: rootURL)?.prefix ?? ""
         async let branchTask = runner.run(arguments: ["branch", "--show-current"], in: rootURL)
         async let remoteTask = runner.run(arguments: ["config", "--get", "remote.origin.url"], in: rootURL)
-        async let statusTask = runner.run(arguments: ["status", "--porcelain=v1", "-uall"], in: rootURL)
-        async let numstatTask = runner.run(arguments: ["diff", "--numstat"], in: rootURL)
-        async let cachedNumstatTask = runner.run(arguments: ["diff", "--cached", "--numstat"], in: rootURL)
+        async let statusTask = runner.run(arguments: ["-c", "core.quotepath=false", "status", "--porcelain=v1", "-uall", "--", "."], in: rootURL)
+        async let numstatTask = runner.run(arguments: ["diff", "--relative", "--numstat"], in: rootURL)
+        async let cachedNumstatTask = runner.run(arguments: ["diff", "--cached", "--relative", "--numstat"], in: rootURL)
 
         let (branchResult, remoteResult, statusResult, numstatResult, cachedNumstatResult) = await (
             branchTask, remoteTask, statusTask, numstatTask, cachedNumstatTask
@@ -232,7 +238,8 @@ final class SourceControlModel {
             await applyStatusResults(
                 statusResult: statusResult,
                 numstatResult: numstatResult,
-                cachedNumstatResult: cachedNumstatResult
+                cachedNumstatResult: cachedNumstatResult,
+                repoPrefix: repoPrefix
             )
         }
     }
@@ -268,7 +275,8 @@ final class SourceControlModel {
     private func applyStatusResults(
         statusResult: GitRunner.Result,
         numstatResult: GitRunner.Result,
-        cachedNumstatResult: GitRunner.Result
+        cachedNumstatResult: GitRunner.Result,
+        repoPrefix: String = ""
     ) async {
         var unstagedStats: [String: (add: Int, del: Int)] = [:]
         for line in numstatResult.stdout.split(separator: "\n") {
@@ -294,6 +302,11 @@ final class SourceControlModel {
         var newUnstaged: [GitFileItem] = []
         var lineCountTargets: [URL] = []
 
+        func strippingPrefix(_ value: String) -> String {
+            guard !repoPrefix.isEmpty, value.hasPrefix(repoPrefix) else { return value }
+            return String(value.dropFirst(repoPrefix.count))
+        }
+
         let lines = statusResult.stdout.split(separator: "\n", omittingEmptySubsequences: true)
         for line in lines {
             guard line.count >= 3 else { continue }
@@ -306,12 +319,12 @@ final class SourceControlModel {
                     let parts = rawPath.components(separatedBy: " -> ")
                     let oldP = parts[0].trimmingCharacters(in: CharacterSet(charactersIn: "\" \t"))
                     let newP = parts[1].trimmingCharacters(in: CharacterSet(charactersIn: "\" \t"))
-                    return (newP, oldP)
+                    return (strippingPrefix(newP), strippingPrefix(oldP))
                 }
                 let clean = rawPath.hasPrefix("\"") && rawPath.hasSuffix("\"")
                     ? String(rawPath.dropFirst().dropLast())
                     : rawPath
-                return (clean, nil)
+                return (strippingPrefix(clean), nil)
             }()
 
             if indexCode != " " && indexCode != "?" && indexCode != "!" {
@@ -348,9 +361,14 @@ final class SourceControlModel {
         }
 
         if !lineCountTargets.isEmpty {
-            let lineCounts = await Task.detached(priority: .utility) {
+            let lineCountsTask = Task.detached(priority: .utility) {
                 Self.countFileLinesBatch(for: lineCountTargets)
-            }.value
+            }
+            let lineCounts = await withTaskCancellationHandler {
+                await lineCountsTask.value
+            } onCancel: {
+                lineCountsTask.cancel()
+            }
             guard !Task.isCancelled else { return }
 
             for idx in newStaged.indices where newStaged[idx].status == .added && newStaged[idx].additions == 0 {
@@ -367,6 +385,7 @@ final class SourceControlModel {
             }
         }
 
+        let filesChanged = self.stagedFiles != newStaged || self.unstagedFiles != newUnstaged
         self.stagedFiles = newStaged
         self.unstagedFiles = newUnstaged
 
@@ -384,8 +403,10 @@ final class SourceControlModel {
             }
         }
         self.statusByPath = statusMap
-        self.invalidateDiffCache()
-        self.statusVersion += 1
+        if filesChanged {
+            self.invalidateDiffCache()
+            self.statusVersion += 1
+        }
     }
 
     private(set) var statusByPath: [String: GitFileItem.Status] = [:]
@@ -571,17 +592,21 @@ final class SourceControlModel {
 
     func stageFolder(_ path: String) async {
         _ = await runner.run(arguments: ["add", "--", path], in: rootURL)
+        guard !Task.isCancelled else { return }
         await loadStatus()
     }
 
     func unstageFolder(_ path: String) async {
         _ = await runner.run(arguments: ["restore", "--staged", "--", path], in: rootURL)
+        guard !Task.isCancelled else { return }
         await loadStatus()
     }
 
     func discardFolderChanges(_ path: String) async {
         _ = await runner.run(arguments: ["restore", "--", path], in: rootURL)
+        guard !Task.isCancelled else { return }
         _ = await runner.run(arguments: ["clean", "-fd", "--", path], in: rootURL)
+        guard !Task.isCancelled else { return }
         await loadStatus()
     }
 
@@ -744,9 +769,13 @@ final class SourceControlModel {
     func scheduleAutoPrune(seconds: TimeInterval = 45) {
         autoPruneTask?.cancel()
         guard hasExtraCommits else { return }
-        autoPruneTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
-            guard !Task.isCancelled else { return }
+        autoPruneTask = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(for: .seconds(seconds))
+            } catch {
+                return
+            }
+            guard let self, !Task.isCancelled else { return }
             if self.isInspectingOlderCommit {
                 self.scheduleAutoPrune(seconds: 30)
                 return
@@ -914,23 +943,41 @@ final class SourceControlModel {
 
     // MARK: - Actions
 
+    private func performMutation(_ operation: () async -> Void) async {
+        guard !isOperating else { return }
+        isOperating = true
+        defer { isOperating = false }
+        await operation()
+    }
+
+    private func performMutation<T>(_ fallback: T, operation: () async -> T) async -> T {
+        guard !isOperating else { return fallback }
+        isOperating = true
+        defer { isOperating = false }
+        return await operation()
+    }
+
     func stageFile(_ file: GitFileItem) async {
         _ = await runner.run(arguments: ["add", "--", file.relativePath], in: rootURL)
+        guard !Task.isCancelled else { return }
         await loadStatus()
     }
 
     func unstageFile(_ file: GitFileItem) async {
         _ = await runner.run(arguments: ["restore", "--staged", "--", file.relativePath], in: rootURL)
+        guard !Task.isCancelled else { return }
         await loadStatus()
     }
 
     func stageAll() async {
         _ = await runner.run(arguments: ["add", "-A"], in: rootURL)
+        guard !Task.isCancelled else { return }
         await loadStatus()
     }
 
     func unstageAll() async {
         _ = await runner.run(arguments: ["restore", "--staged", "."], in: rootURL)
+        guard !Task.isCancelled else { return }
         await loadStatus()
     }
 
@@ -942,17 +989,22 @@ final class SourceControlModel {
             _ = await runner.run(arguments: ["restore", "--", file.relativePath], in: rootURL)
         }
         invalidateDiffCache(for: file.relativePath)
+        guard !Task.isCancelled else { return }
         await loadStatus()
         onFileDiscarded?(file.relativePath)
     }
 
     func discardAllChanges() async {
-        _ = await runner.run(arguments: ["restore", "."], in: rootURL)
-        _ = await runner.run(arguments: ["clean", "-fd"], in: rootURL)
-        invalidateDiffCache()
-        await loadStatus()
-        onFileDiscarded?("")
-        notifyAction(message: "Discarded all uncommitted changes", title: "Changes Discarded", isFailure: false)
+        await performMutation {
+            _ = await runner.run(arguments: ["restore", "."], in: rootURL)
+            guard !Task.isCancelled else { return }
+            _ = await runner.run(arguments: ["clean", "-fd"], in: rootURL)
+            invalidateDiffCache()
+            guard !Task.isCancelled else { return }
+            await loadStatus()
+            onFileDiscarded?("")
+            notifyAction(message: "Discarded all uncommitted changes", title: "Changes Discarded", isFailure: false)
+        }
     }
 
     func cleanErrorMessage(_ raw: String, fallback: String) -> String {
@@ -1124,65 +1176,74 @@ final class SourceControlModel {
         let trimmed = commitMessage.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
 
-        // If no staged changes exist but unstaged changes do, offer auto-staging or stage tracked
-        if stagedFiles.isEmpty && !unstagedFiles.isEmpty {
-            _ = await runner.run(arguments: ["add", "-u"], in: rootURL)
-        }
+        return await performMutation(false) {
+            // If no staged changes exist but unstaged changes do, offer auto-staging or stage tracked
+            if stagedFiles.isEmpty && !unstagedFiles.isEmpty {
+                _ = await runner.run(arguments: ["add", "-u"], in: rootURL)
+                guard !Task.isCancelled else { return false }
+            }
 
-        let result = await runner.run(arguments: ["commit", "-m", trimmed], in: rootURL)
-        if result.isSuccess {
-            commitMessage = ""
-            errorMessage = nil
-            await refresh()
-            notifyAction(message: trimmed, title: "Commit Created", isFailure: false)
-            return true
-        } else {
-            let alert = parseGitError(result.stderr, fallbackTitle: "Commit Failed", fallbackMessage: "Could not create commit.")
-            errorMessage = alert.message
-            activeAlert = alert
-            notifyAction(message: alert.message, title: alert.title, isFailure: true)
-            return false
+            let result = await runner.run(arguments: ["commit", "-m", trimmed], in: rootURL)
+            guard !Task.isCancelled else { return false }
+            if result.isSuccess {
+                commitMessage = ""
+                errorMessage = nil
+                await refresh()
+                notifyAction(message: trimmed, title: "Commit Created", isFailure: false)
+                return true
+            } else {
+                let alert = parseGitError(result.stderr, fallbackTitle: "Commit Failed", fallbackMessage: "Could not create commit.")
+                errorMessage = alert.message
+                activeAlert = alert
+                notifyAction(message: alert.message, title: alert.title, isFailure: true)
+                return false
+            }
         }
     }
 
     func push() async {
-        let result = await runner.run(arguments: ["push"], in: rootURL)
-        if result.isSuccess {
-            errorMessage = nil
-            await refresh()
-            notifyAction(message: "Pushed commits to remote", title: "Git Push Succeeded", isFailure: false)
-            return
-        }
+        await performMutation {
+            let result = await runner.run(arguments: ["push"], in: rootURL)
+            guard !Task.isCancelled else { return }
+            if result.isSuccess {
+                errorMessage = nil
+                await refresh()
+                notifyAction(message: "Pushed commits to remote", title: "Git Push Succeeded", isFailure: false)
+                return
+            }
 
-        let lower = result.stderr.lowercased()
-        // If push failed because no upstream branch exists, auto-link to remote and push
-        if (lower.contains("no upstream branch") || lower.contains("set-upstream") || lower.contains("no tracking information")),
-           let branch = branchName, !branch.isEmpty, branch != "HEAD" {
-            let remotesRes = await runner.run(arguments: ["remote"], in: rootURL)
-            let remotes = remotesRes.stdout.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
-            let targetRemote = remotes.contains("origin") ? "origin" : (remotes.first ?? "origin")
+            let lower = result.stderr.lowercased()
+            // If push failed because no upstream branch exists, auto-link to remote and push
+            if (lower.contains("no upstream branch") || lower.contains("set-upstream") || lower.contains("no tracking information")),
+               let branch = branchName, !branch.isEmpty, branch != "HEAD" {
+                let remotesRes = await runner.run(arguments: ["remote"], in: rootURL)
+                guard !Task.isCancelled else { return }
+                let remotes = remotesRes.stdout.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+                let targetRemote = remotes.contains("origin") ? "origin" : (remotes.first ?? "origin")
 
-            if !targetRemote.isEmpty && (remoteOriginURL != nil || !remotes.isEmpty) {
-                let upstreamRes = await runner.run(arguments: ["push", "--set-upstream", targetRemote, branch], in: rootURL)
-                if upstreamRes.isSuccess {
-                    errorMessage = nil
-                    await refresh()
-                    notifyAction(message: "Pushed and linked \(branch) to \(targetRemote)", title: "Git Push Succeeded", isFailure: false)
-                    return
-                } else {
-                    let alert = parseGitError(upstreamRes.stderr, fallbackTitle: "Push Failed", fallbackMessage: "Could not push and link branch to remote.")
-                    errorMessage = alert.message
-                    activeAlert = alert
-                    notifyAction(message: alert.message, title: alert.title, isFailure: true)
-                    return
+                if !targetRemote.isEmpty && (remoteOriginURL != nil || !remotes.isEmpty) {
+                    let upstreamRes = await runner.run(arguments: ["push", "--set-upstream", targetRemote, branch], in: rootURL)
+                    guard !Task.isCancelled else { return }
+                    if upstreamRes.isSuccess {
+                        errorMessage = nil
+                        await refresh()
+                        notifyAction(message: "Pushed and linked \(branch) to \(targetRemote)", title: "Git Push Succeeded", isFailure: false)
+                        return
+                    } else {
+                        let alert = parseGitError(upstreamRes.stderr, fallbackTitle: "Push Failed", fallbackMessage: "Could not push and link branch to remote.")
+                        errorMessage = alert.message
+                        activeAlert = alert
+                        notifyAction(message: alert.message, title: alert.title, isFailure: true)
+                        return
+                    }
                 }
             }
-        }
 
-        let alert = parseGitError(result.stderr, fallbackTitle: "Push Failed", fallbackMessage: "Could not push commits to the remote repository.")
-        errorMessage = alert.message
-        activeAlert = alert
-        notifyAction(message: alert.message, title: alert.title, isFailure: true)
+            let alert = parseGitError(result.stderr, fallbackTitle: "Push Failed", fallbackMessage: "Could not push commits to the remote repository.")
+            errorMessage = alert.message
+            activeAlert = alert
+            notifyAction(message: alert.message, title: alert.title, isFailure: true)
+        }
     }
 
     func publishCurrentBranch() async {
@@ -1192,52 +1253,62 @@ final class SourceControlModel {
             notifyAction(message: alert.message, title: alert.title, isFailure: true)
             return
         }
-        let remotesRes = await runner.run(arguments: ["remote"], in: rootURL)
-        let remotes = remotesRes.stdout.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
-        let targetRemote = remotes.contains("origin") ? "origin" : (remotes.first ?? "origin")
+        await performMutation {
+            let remotesRes = await runner.run(arguments: ["remote"], in: rootURL)
+            guard !Task.isCancelled else { return }
+            let remotes = remotesRes.stdout.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+            let targetRemote = remotes.contains("origin") ? "origin" : (remotes.first ?? "origin")
 
-        let result = await runner.run(arguments: ["push", "--set-upstream", targetRemote, branch], in: rootURL)
-        if result.isSuccess {
-            errorMessage = nil
-            await refresh()
-            notifyAction(message: "Published “\(branch)” to \(targetRemote)", title: "Branch Published", isFailure: false)
-        } else {
-            let alert = parseGitError(result.stderr, fallbackTitle: "Publish Branch Failed", fallbackMessage: "Could not publish branch to remote.")
-            errorMessage = alert.message
-            activeAlert = alert
-            notifyAction(message: alert.message, title: alert.title, isFailure: true)
+            let result = await runner.run(arguments: ["push", "--set-upstream", targetRemote, branch], in: rootURL)
+            guard !Task.isCancelled else { return }
+            if result.isSuccess {
+                errorMessage = nil
+                await refresh()
+                notifyAction(message: "Published “\(branch)” to \(targetRemote)", title: "Branch Published", isFailure: false)
+            } else {
+                let alert = parseGitError(result.stderr, fallbackTitle: "Publish Branch Failed", fallbackMessage: "Could not publish branch to remote.")
+                errorMessage = alert.message
+                activeAlert = alert
+                notifyAction(message: alert.message, title: alert.title, isFailure: true)
+            }
         }
     }
 
     func pull() async {
-        let result = await runner.run(arguments: ["pull"], in: rootURL)
-        if result.isSuccess {
-            errorMessage = nil
-            await refresh()
-            notifyAction(message: "Pulled latest updates from remote", title: "Git Pull Succeeded", isFailure: false)
-        } else {
-            let alert = parseGitError(result.stderr, fallbackTitle: "Pull Failed", fallbackMessage: "Could not pull updates from the remote repository.")
-            errorMessage = alert.message
-            activeAlert = alert
-            notifyAction(message: alert.message, title: alert.title, isFailure: true)
+        await performMutation {
+            let result = await runner.run(arguments: ["pull"], in: rootURL)
+            guard !Task.isCancelled else { return }
+            if result.isSuccess {
+                errorMessage = nil
+                await refresh()
+                notifyAction(message: "Pulled latest updates from remote", title: "Git Pull Succeeded", isFailure: false)
+            } else {
+                let alert = parseGitError(result.stderr, fallbackTitle: "Pull Failed", fallbackMessage: "Could not pull updates from the remote repository.")
+                errorMessage = alert.message
+                activeAlert = alert
+                notifyAction(message: alert.message, title: alert.title, isFailure: true)
+            }
         }
     }
 
     func fetch(prune: Bool = false) async {
-        var args = ["fetch"]
-        if prune {
-            args.append("--prune")
-        }
-        let result = await runner.run(arguments: args, in: rootURL)
-        if result.isSuccess {
-            errorMessage = nil
-            await refresh()
-            notifyAction(message: prune ? "Fetched and pruned remote tracking branches" : "Fetched latest remote tracking branches", title: "Git Fetch Succeeded", isFailure: false)
-        } else {
-            let alert = parseGitError(result.stderr, fallbackTitle: "Fetch Failed", fallbackMessage: "Could not fetch changes from the remote repository.")
-            errorMessage = alert.message
-            activeAlert = alert
-            notifyAction(message: alert.message, title: alert.title, isFailure: true)
+        await performMutation {
+            var args = ["fetch"]
+            if prune {
+                args.append("--prune")
+            }
+            let result = await runner.run(arguments: args, in: rootURL)
+            guard !Task.isCancelled else { return }
+            if result.isSuccess {
+                errorMessage = nil
+                await refresh()
+                notifyAction(message: prune ? "Fetched and pruned remote tracking branches" : "Fetched latest remote tracking branches", title: "Git Fetch Succeeded", isFailure: false)
+            } else {
+                let alert = parseGitError(result.stderr, fallbackTitle: "Fetch Failed", fallbackMessage: "Could not fetch changes from the remote repository.")
+                errorMessage = alert.message
+                activeAlert = alert
+                notifyAction(message: alert.message, title: alert.title, isFailure: true)
+            }
         }
     }
 
@@ -1257,112 +1328,130 @@ final class SourceControlModel {
 
     @discardableResult
     func stash(message: String? = nil) async -> Bool {
-        var args = ["stash", "push", "-u"]
-        if let msg = message?.trimmingCharacters(in: .whitespacesAndNewlines), !msg.isEmpty {
-            args.append(contentsOf: ["-m", msg])
-        }
-        let result = await runner.run(arguments: args, in: rootURL)
-        if result.isSuccess {
-            errorMessage = nil
-            await refresh()
-            notifyAction(message: "Saved working changes to stash", title: "Stash Created", isFailure: false)
-            return true
-        } else {
-            let alert = parseGitError(result.stderr, fallbackTitle: "Stash Failed", fallbackMessage: "Could not stash working changes.")
-            errorMessage = alert.message
-            activeAlert = alert
-            notifyAction(message: alert.message, title: alert.title, isFailure: true)
-            return false
+        await performMutation(false) {
+            var args = ["stash", "push", "-u"]
+            if let msg = message?.trimmingCharacters(in: .whitespacesAndNewlines), !msg.isEmpty {
+                args.append(contentsOf: ["-m", msg])
+            }
+            let result = await runner.run(arguments: args, in: rootURL)
+            guard !Task.isCancelled else { return false }
+            if result.isSuccess {
+                errorMessage = nil
+                await refresh()
+                notifyAction(message: "Saved working changes to stash", title: "Stash Created", isFailure: false)
+                return true
+            } else {
+                let alert = parseGitError(result.stderr, fallbackTitle: "Stash Failed", fallbackMessage: "Could not stash working changes.")
+                errorMessage = alert.message
+                activeAlert = alert
+                notifyAction(message: alert.message, title: alert.title, isFailure: true)
+                return false
+            }
         }
     }
 
     @discardableResult
     func popStash() async -> Bool {
-        let result = await runner.run(arguments: ["stash", "pop"], in: rootURL)
-        if result.isSuccess {
-            errorMessage = nil
-            await refresh()
-            notifyAction(message: "Popped and applied latest stash", title: "Stash Popped", isFailure: false)
-            return true
-        } else {
-            let alert = parseGitError(result.stderr, fallbackTitle: "Pop Stash Failed", fallbackMessage: "Could not restore the latest stash.")
-            errorMessage = alert.message
-            activeAlert = alert
-            notifyAction(message: alert.message, title: alert.title, isFailure: true)
-            return false
+        await performMutation(false) {
+            let result = await runner.run(arguments: ["stash", "pop"], in: rootURL)
+            guard !Task.isCancelled else { return false }
+            if result.isSuccess {
+                errorMessage = nil
+                await refresh()
+                notifyAction(message: "Popped and applied latest stash", title: "Stash Popped", isFailure: false)
+                return true
+            } else {
+                let alert = parseGitError(result.stderr, fallbackTitle: "Pop Stash Failed", fallbackMessage: "Could not restore the latest stash.")
+                errorMessage = alert.message
+                activeAlert = alert
+                notifyAction(message: alert.message, title: alert.title, isFailure: true)
+                return false
+            }
         }
     }
 
     @discardableResult
     func applyStash() async -> Bool {
-        let result = await runner.run(arguments: ["stash", "apply"], in: rootURL)
-        if result.isSuccess {
-            errorMessage = nil
-            await refresh()
-            notifyAction(message: "Applied latest stash changes", title: "Stash Applied", isFailure: false)
-            return true
-        } else {
-            let alert = parseGitError(result.stderr, fallbackTitle: "Apply Stash Failed", fallbackMessage: "Could not apply the latest stash.")
-            errorMessage = alert.message
-            activeAlert = alert
-            notifyAction(message: alert.message, title: alert.title, isFailure: true)
-            return false
+        await performMutation(false) {
+            let result = await runner.run(arguments: ["stash", "apply"], in: rootURL)
+            guard !Task.isCancelled else { return false }
+            if result.isSuccess {
+                errorMessage = nil
+                await refresh()
+                notifyAction(message: "Applied latest stash changes", title: "Stash Applied", isFailure: false)
+                return true
+            } else {
+                let alert = parseGitError(result.stderr, fallbackTitle: "Apply Stash Failed", fallbackMessage: "Could not apply the latest stash.")
+                errorMessage = alert.message
+                activeAlert = alert
+                notifyAction(message: alert.message, title: alert.title, isFailure: true)
+                return false
+            }
         }
     }
 
     @discardableResult
     func dropStash() async -> Bool {
-        let result = await runner.run(arguments: ["stash", "drop"], in: rootURL)
-        if result.isSuccess {
-            errorMessage = nil
-            await refresh()
-            notifyAction(message: "Dropped latest stash", title: "Stash Dropped", isFailure: false)
-            return true
-        } else {
-            let alert = parseGitError(result.stderr, fallbackTitle: "Drop Stash Failed", fallbackMessage: "Could not drop the latest stash.")
-            errorMessage = alert.message
-            activeAlert = alert
-            notifyAction(message: alert.message, title: alert.title, isFailure: true)
-            return false
+        await performMutation(false) {
+            let result = await runner.run(arguments: ["stash", "drop"], in: rootURL)
+            guard !Task.isCancelled else { return false }
+            if result.isSuccess {
+                errorMessage = nil
+                await refresh()
+                notifyAction(message: "Dropped latest stash", title: "Stash Dropped", isFailure: false)
+                return true
+            } else {
+                let alert = parseGitError(result.stderr, fallbackTitle: "Drop Stash Failed", fallbackMessage: "Could not drop the latest stash.")
+                errorMessage = alert.message
+                activeAlert = alert
+                notifyAction(message: alert.message, title: alert.title, isFailure: true)
+                return false
+            }
         }
     }
 
     @discardableResult
     func checkout(branch: GitBranchItem) async -> (success: Bool, error: String?) {
         let branchName = branch.isRemote ? String(branch.name.split(separator: "/").dropFirst().joined(separator: "/")) : branch.name
-        let result = await runner.run(arguments: ["checkout", branchName], in: rootURL)
-        if result.isSuccess {
-            errorMessage = nil
-            await refresh()
-            notifyAction(message: "Switched to branch “\(branchName)”", title: "Checkout Succeeded", isFailure: false)
-            return (true, nil)
-        } else {
-            let alert = parseGitError(result.stderr, fallbackTitle: "Checkout Failed", fallbackMessage: "Could not switch to branch “\(branchName)”.")
-            errorMessage = alert.message
-            notifyAction(message: alert.message, title: alert.title, isFailure: true)
-            return (false, result.stderr)
+        return await performMutation((false, "Another Git operation is already in progress.")) {
+            let result = await runner.run(arguments: ["checkout", branchName], in: rootURL)
+            guard !Task.isCancelled else { return (false, "Cancelled") }
+            if result.isSuccess {
+                errorMessage = nil
+                await refresh()
+                notifyAction(message: "Switched to branch “\(branchName)”", title: "Checkout Succeeded", isFailure: false)
+                return (true, nil)
+            } else {
+                let alert = parseGitError(result.stderr, fallbackTitle: "Checkout Failed", fallbackMessage: "Could not switch to branch “\(branchName)”.")
+                errorMessage = alert.message
+                notifyAction(message: alert.message, title: alert.title, isFailure: true)
+                return (false, result.stderr)
+            }
         }
     }
 
     func createBranch(name: String, from baseBranch: String? = nil) async -> Bool {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
-        var args = ["checkout", "-b", trimmed]
-        if let base = baseBranch?.trimmingCharacters(in: .whitespacesAndNewlines), !base.isEmpty {
-            args.append(base)
-        }
-        let result = await runner.run(arguments: args, in: rootURL)
-        if result.isSuccess {
-            errorMessage = nil
-            await refresh()
-            notifyAction(message: "Created and switched to branch “\(trimmed)”", title: "Branch Created", isFailure: false)
-            return true
-        } else {
-            let alert = parseGitError(result.stderr, fallbackTitle: "Create Branch Failed", fallbackMessage: "Failed to create branch “\(trimmed)”.")
-            errorMessage = alert.message
-            activeAlert = alert
-            notifyAction(message: alert.message, title: alert.title, isFailure: true)
-            return false
+        return await performMutation(false) {
+            var args = ["checkout", "-b", trimmed]
+            if let base = baseBranch?.trimmingCharacters(in: .whitespacesAndNewlines), !base.isEmpty {
+                args.append(base)
+            }
+            let result = await runner.run(arguments: args, in: rootURL)
+            guard !Task.isCancelled else { return false }
+            if result.isSuccess {
+                errorMessage = nil
+                await refresh()
+                notifyAction(message: "Created and switched to branch “\(trimmed)”", title: "Branch Created", isFailure: false)
+                return true
+            } else {
+                let alert = parseGitError(result.stderr, fallbackTitle: "Create Branch Failed", fallbackMessage: "Failed to create branch “\(trimmed)”.")
+                errorMessage = alert.message
+                activeAlert = alert
+                notifyAction(message: alert.message, title: alert.title, isFailure: true)
+                return false
+            }
         }
     }
 
@@ -1372,102 +1461,118 @@ final class SourceControlModel {
 
     @discardableResult
     func checkoutCommit(_ commitHash: String) async -> (success: Bool, error: String?) {
-        let result = await runner.run(arguments: ["checkout", commitHash], in: rootURL)
-        if result.isSuccess {
-            errorMessage = nil
-            await refresh()
-            notifyAction(message: "Checked out commit \(commitHash.prefix(7))", title: "Checkout Succeeded", isFailure: false)
-            return (true, nil)
-        } else {
-            let alert = parseGitError(result.stderr, fallbackTitle: "Checkout Failed", fallbackMessage: "Could not checkout commit “\(commitHash)”.")
-            errorMessage = alert.message
-            activeAlert = alert
-            notifyAction(message: alert.message, title: alert.title, isFailure: true)
-            return (false, result.stderr)
+        await performMutation((false, "Another Git operation is already in progress.")) {
+            let result = await runner.run(arguments: ["checkout", commitHash], in: rootURL)
+            guard !Task.isCancelled else { return (false, "Cancelled") }
+            if result.isSuccess {
+                errorMessage = nil
+                await refresh()
+                notifyAction(message: "Checked out commit \(commitHash.prefix(7))", title: "Checkout Succeeded", isFailure: false)
+                return (true, nil)
+            } else {
+                let alert = parseGitError(result.stderr, fallbackTitle: "Checkout Failed", fallbackMessage: "Could not checkout commit “\(commitHash)”.")
+                errorMessage = alert.message
+                activeAlert = alert
+                notifyAction(message: alert.message, title: alert.title, isFailure: true)
+                return (false, result.stderr)
+            }
         }
     }
 
     @discardableResult
     func cherryPick(commitHash: String) async -> (success: Bool, error: String?) {
-        let result = await runner.run(arguments: ["cherry-pick", commitHash], in: rootURL)
-        if result.isSuccess {
-            errorMessage = nil
-            await refresh()
-            notifyAction(message: "Cherry-picked commit \(commitHash.prefix(7))", title: "Cherry-pick Succeeded", isFailure: false)
-            return (true, nil)
-        } else {
-            let alert = parseGitError(result.stderr, fallbackTitle: "Cherry-pick Failed", fallbackMessage: "Could not cherry-pick commit “\(commitHash)”.")
-            errorMessage = alert.message
-            activeAlert = alert
-            notifyAction(message: alert.message, title: alert.title, isFailure: true)
-            return (false, result.stderr)
+        await performMutation((false, "Another Git operation is already in progress.")) {
+            let result = await runner.run(arguments: ["cherry-pick", commitHash], in: rootURL)
+            guard !Task.isCancelled else { return (false, "Cancelled") }
+            if result.isSuccess {
+                errorMessage = nil
+                await refresh()
+                notifyAction(message: "Cherry-picked commit \(commitHash.prefix(7))", title: "Cherry-pick Succeeded", isFailure: false)
+                return (true, nil)
+            } else {
+                let alert = parseGitError(result.stderr, fallbackTitle: "Cherry-pick Failed", fallbackMessage: "Could not cherry-pick commit “\(commitHash)”.")
+                errorMessage = alert.message
+                activeAlert = alert
+                notifyAction(message: alert.message, title: alert.title, isFailure: true)
+                return (false, result.stderr)
+            }
         }
     }
 
     @discardableResult
     func returnToLatestBranch() async -> Bool {
-        let target = lastKnownBranch.isEmpty ? "development" : lastKnownBranch
-        let result = await runner.run(arguments: ["checkout", target], in: rootURL)
-        if result.isSuccess {
-            errorMessage = nil
-            await refresh()
-            notifyAction(message: "Switched to branch “\(target)”", title: "Checkout Succeeded", isFailure: false)
-            return true
-        } else {
-            let alert = parseGitError(result.stderr, fallbackTitle: "Switch Branch Failed", fallbackMessage: "Could not return to branch “\(target)”.")
-            errorMessage = alert.message
-            activeAlert = alert
-            notifyAction(message: alert.message, title: alert.title, isFailure: true)
-            return false
+        await performMutation(false) {
+            let target = lastKnownBranch.isEmpty ? "development" : lastKnownBranch
+            let result = await runner.run(arguments: ["checkout", target], in: rootURL)
+            guard !Task.isCancelled else { return false }
+            if result.isSuccess {
+                errorMessage = nil
+                await refresh()
+                notifyAction(message: "Switched to branch “\(target)”", title: "Checkout Succeeded", isFailure: false)
+                return true
+            } else {
+                let alert = parseGitError(result.stderr, fallbackTitle: "Switch Branch Failed", fallbackMessage: "Could not return to branch “\(target)”.")
+                errorMessage = alert.message
+                activeAlert = alert
+                notifyAction(message: alert.message, title: alert.title, isFailure: true)
+                return false
+            }
         }
     }
 
     func deleteBranch(branch: GitBranchItem, force: Bool = true) async -> Bool {
         guard !branch.isCurrent else { return false }
-        let result: GitRunner.Result
-        if branch.isRemote {
-            let parts = branch.name.split(separator: "/", maxSplits: 1)
-            if parts.count == 2 {
-                let remote = String(parts[0])
-                let remoteBranch = String(parts[1])
-                result = await runner.run(arguments: ["push", remote, "--delete", remoteBranch], in: rootURL)
+        return await performMutation(false) {
+            let result: GitRunner.Result
+            if branch.isRemote {
+                let parts = branch.name.split(separator: "/", maxSplits: 1)
+                if parts.count == 2 {
+                    let remote = String(parts[0])
+                    let remoteBranch = String(parts[1])
+                    result = await runner.run(arguments: ["push", remote, "--delete", remoteBranch], in: rootURL)
+                } else {
+                    result = await runner.run(arguments: ["branch", "-r", "-d", branch.name], in: rootURL)
+                }
             } else {
-                result = await runner.run(arguments: ["branch", "-r", "-d", branch.name], in: rootURL)
+                let safeResult = await runner.run(arguments: ["branch", "-d", branch.name], in: rootURL)
+                guard !Task.isCancelled else { return false }
+                if !safeResult.isSuccess && force {
+                    result = await runner.run(arguments: ["branch", "-D", branch.name], in: rootURL)
+                } else {
+                    result = safeResult
+                }
             }
-        } else {
-            let safeResult = await runner.run(arguments: ["branch", "-d", branch.name], in: rootURL)
-            if !safeResult.isSuccess && force {
-                result = await runner.run(arguments: ["branch", "-D", branch.name], in: rootURL)
-            } else {
-                result = safeResult
-            }
-        }
+            guard !Task.isCancelled else { return false }
 
-        if result.isSuccess {
-            errorMessage = nil
-            await refresh()
-            notifyAction(message: "Deleted branch “\(branch.name)”", title: "Branch Deleted", isFailure: false)
-            return true
-        } else {
-            let alert = parseGitError(result.stderr, fallbackTitle: "Delete Branch Failed", fallbackMessage: "Failed to delete branch “\(branch.name)”.")
-            errorMessage = alert.message
-            activeAlert = alert
-            notifyAction(message: alert.message, title: alert.title, isFailure: true)
-            return false
+            if result.isSuccess {
+                errorMessage = nil
+                await refresh()
+                notifyAction(message: "Deleted branch “\(branch.name)”", title: "Branch Deleted", isFailure: false)
+                return true
+            } else {
+                let alert = parseGitError(result.stderr, fallbackTitle: "Delete Branch Failed", fallbackMessage: "Failed to delete branch “\(branch.name)”.")
+                errorMessage = alert.message
+                activeAlert = alert
+                notifyAction(message: alert.message, title: alert.title, isFailure: true)
+                return false
+            }
         }
     }
 
     func initializeRepository() async {
-        let result = await runner.run(arguments: ["init"], in: rootURL)
-        if result.isSuccess {
-            errorMessage = nil
-            await refresh()
-            notifyAction(message: "Initialized new Git repository", title: "Git Initialized", isFailure: false)
-        } else {
-            let alert = parseGitError(result.stderr, fallbackTitle: "Init Failed", fallbackMessage: "Failed to initialize repository.")
-            errorMessage = alert.message
-            activeAlert = alert
-            notifyAction(message: alert.message, title: alert.title, isFailure: true)
+        await performMutation {
+            let result = await runner.run(arguments: ["init"], in: rootURL)
+            guard !Task.isCancelled else { return }
+            if result.isSuccess {
+                errorMessage = nil
+                await refresh()
+                notifyAction(message: "Initialized new Git repository", title: "Git Initialized", isFailure: false)
+            } else {
+                let alert = parseGitError(result.stderr, fallbackTitle: "Init Failed", fallbackMessage: "Failed to initialize repository.")
+                errorMessage = alert.message
+                activeAlert = alert
+                notifyAction(message: alert.message, title: alert.title, isFailure: true)
+            }
         }
     }
 

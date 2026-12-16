@@ -141,6 +141,11 @@ nonisolated struct CSVTable {
         var rowLine = 1
 
         while index <= units.count {
+            if (index & 0x3FFF) == 0 && Task.isCancelled {
+                rows = []
+                rowCount = 0
+                return
+            }
             // The end of the text ends the last row, as a line break would.
             let isAtEnd = index == units.count
             let unit = isAtEnd ? Self.lineFeed : units[index]

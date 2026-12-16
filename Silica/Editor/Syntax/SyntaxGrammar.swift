@@ -84,14 +84,24 @@ nonisolated struct SyntaxGrammar: SyntaxTokenizer, @unchecked Sendable {
         var tokens: [SyntaxToken] = []
 
         for rule in rules {
-            rule.regex.enumerateMatches(in: string, range: fullRange) { match, _, _ in
+            if Task.isCancelled { return [] }
+            rule.regex.enumerateMatches(in: string, range: fullRange) { match, _, stop in
+                if Task.isCancelled {
+                    stop.pointee = true
+                    return
+                }
                 guard let range = match?.range(at: rule.group), range.location != NSNotFound, range.length > 0 else { return }
                 tokens.append(SyntaxToken(range: range, kind: rule.kind))
             }
         }
 
         if let spanRegex {
-            spanRegex.enumerateMatches(in: string, range: fullRange) { match, _, _ in
+            if Task.isCancelled { return [] }
+            spanRegex.enumerateMatches(in: string, range: fullRange) { match, _, stop in
+                if Task.isCancelled {
+                    stop.pointee = true
+                    return
+                }
                 guard let match else { return }
                 for (index, kind) in spanKinds.enumerated() {
                     let range = match.range(at: index + 1)
@@ -105,6 +115,6 @@ nonisolated struct SyntaxGrammar: SyntaxTokenizer, @unchecked Sendable {
             }
         }
 
-        return tokens
+        return Task.isCancelled ? [] : tokens
     }
 }
