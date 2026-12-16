@@ -169,9 +169,14 @@ final class QuickOpenModel {
         isIndexing = true
         let root = rootURL
         indexTask = Task { [weak self] in
-            let items = await Task.detached(priority: .userInitiated) {
+            let scanTask = Task.detached(priority: .userInitiated) {
                 ProjectFileIndex.scan(root: root)
-            }.value
+            }
+            let items = await withTaskCancellationHandler {
+                await scanTask.value
+            } onCancel: {
+                scanTask.cancel()
+            }
             guard let self, !Task.isCancelled else { return }
             self.items = items
             self.isIndexing = false
@@ -182,6 +187,17 @@ final class QuickOpenModel {
                 self.selectedIndex = index
             }
         }
+    }
+
+    func cancelIndexing() {
+        indexTask?.cancel()
+        indexTask = nil
+        isIndexing = false
+    }
+
+    func clearTransientState() {
+        cancelIndexing()
+        results = []
     }
 }
 
@@ -207,8 +223,7 @@ nonisolated enum ProjectFileIndex {
         // Ignore rules in effect inside each folder, keyed by project-relative path.
         // The enumerator visits a folder before its contents, so a parent's entry
         // always exists when a child needs it.
-        let rootRules = GitIgnoreStack()
-            .adding(GitIgnoreFile(base: "", url: root.appending(path: ".git/info/exclude")))
+        let rootRules = GitIgnoreStack.project(at: root)
             .adding(GitIgnoreFile(base: "", url: root.appending(path: ".gitignore")))
         var rulesByFolder: [String: GitIgnoreStack] = ["": rootRules]
 

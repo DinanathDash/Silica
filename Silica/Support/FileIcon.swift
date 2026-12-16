@@ -8,27 +8,51 @@ struct FileIcon: View {
     var isDirectory = false
     var isExpanded = false
     var width: CGFloat? = nil
+    var isSymbolicLink: Bool? = nil
+
+    private var resolvedIsSymbolicLink: Bool {
+        if let isSymbolicLink { return isSymbolicLink }
+        guard url.isFileURL else { return false }
+        return (try? url.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) ?? false
+    }
 
     var body: some View {
         let effectiveWidth = width ?? EditorSettings.shared.sidebarIconWidth
         let (iconName, fallbackSymbol, color) = Self.style(for: url, isDirectory: isDirectory, isExpanded: isExpanded)
-        if let iconName, let nsImage = PierreIconCache.shared.image(named: iconName) {
-            Image(nsImage: nsImage)
-                .resizable()
-                .renderingMode(.template)
-                .aspectRatio(contentMode: .fit)
-                .foregroundStyle(color)
-                .frame(width: effectiveWidth, height: effectiveWidth)
-        } else if isDirectory {
-            Image(nsImage: FolderIcons.shared.icon(for: url))
-                .resizable()
-                .interpolation(.high)
-                .aspectRatio(contentMode: .fit)
-                .frame(width: effectiveWidth, height: effectiveWidth, alignment: .center)
-        } else {
-            Image(systemName: fallbackSymbol)
-                .foregroundStyle(color)
-                .frame(width: effectiveWidth, height: effectiveWidth)
+        Group {
+            if let iconName, let nsImage = PierreIconCache.shared.image(named: iconName) {
+                Image(nsImage: nsImage)
+                    .resizable()
+                    .renderingMode(.template)
+                    .aspectRatio(contentMode: .fit)
+                    .foregroundStyle(color)
+                    .frame(width: effectiveWidth, height: effectiveWidth)
+            } else if isDirectory {
+                Image(nsImage: FolderIcons.shared.icon(for: url))
+                    .resizable()
+                    .interpolation(.high)
+                    .aspectRatio(contentMode: .fit)
+                    .frame(width: effectiveWidth, height: effectiveWidth, alignment: .center)
+            } else {
+                Image(systemName: fallbackSymbol)
+                    .foregroundStyle(color)
+                    .frame(width: effectiveWidth, height: effectiveWidth)
+            }
+        }
+        .overlay(alignment: .bottomLeading) {
+            if resolvedIsSymbolicLink {
+                Image(systemName: "arrow.up.forward")
+                    .font(.system(size: max(effectiveWidth * 0.42, 6), weight: .bold))
+                    .foregroundStyle(.primary)
+                    .padding(1)
+                    .background(
+                        RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                            .fill(.background)
+                            .shadow(color: .black.opacity(0.22), radius: 0.5, y: 0.5)
+                    )
+                    .offset(x: -1.5, y: 1.5)
+                    .allowsHitTesting(false)
+            }
         }
     }
 
@@ -109,9 +133,11 @@ struct FileIcon: View {
 final class PierreIconCache {
     static let shared = PierreIconCache()
     private var cache: [String: NSImage] = [:]
+    private var missing: Set<String> = []
 
     func image(named name: String) -> NSImage? {
         if let cached = cache[name] { return cached }
+        if missing.contains(name) { return nil }
         let possibleURLs: [URL?] = [
             Bundle.main.url(forResource: name, withExtension: "svg"),
             Bundle.main.url(forResource: name, withExtension: "svg", subdirectory: "Icons"),
@@ -128,6 +154,7 @@ final class PierreIconCache {
                 return image
             }
         }
+        missing.insert(name)
         return nil
     }
 }

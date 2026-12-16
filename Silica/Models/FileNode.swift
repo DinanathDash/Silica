@@ -7,6 +7,9 @@ final class FileNode: Identifiable {
     let url: URL
     let name: String
     let isDirectory: Bool
+    private(set) var isSymbolicLink: Bool
+    private(set) var isBrokenSymlink: Bool
+    private(set) var symlinkTarget: String?
     /// Path from the project root, "" for the root itself; used to match ignore rules.
     let relativePath: String
 
@@ -32,24 +35,31 @@ final class FileNode: Identifiable {
     /// dotfiles (which Finder hides).
     var isDimmed: Bool { isIgnored || (dimsDotfiles && name.hasPrefix(".")) }
 
-    /// The project root, with the repository's `.git/info/exclude` rules.
+    /// The project root, with the repository's `info/exclude` and ancestor `.gitignore` rules.
     convenience init(root url: URL) {
-        let rules = GitIgnoreStack()
-            .adding(GitIgnoreFile(base: "", url: url.appending(path: ".git/info/exclude")))
-        let isRepository = FileManager.default.fileExists(atPath: url.appending(path: ".git").path(percentEncoded: false))
+        let repository = GitRepository.locate(containing: url)
+        let rules = GitIgnoreStack.project(at: url, in: repository)
+        // Also for a folder inside a repository, or a worktree, whose `.git` is a file;
+        // not for one in a folder the repository ignores.
+        let isRepository = repository != nil && rules != nil
+        let isSymlink = (try? url.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) ?? false
+        let target = isSymlink ? (try? FileManager.default.destinationOfSymbolicLink(atPath: url.path(percentEncoded: false))) : nil
         self.init(
-            url: url, isDirectory: true, relativePath: "", isIgnored: false,
-            dimsDotfiles: !isRepository, inheritedRules: rules
+            url: url, isDirectory: true, isSymbolicLink: isSymlink, isBrokenSymlink: false, symlinkTarget: target,
+            relativePath: "", isIgnored: false, dimsDotfiles: !isRepository, inheritedRules: rules ?? GitIgnoreStack()
         )
     }
 
     private init(
-        url: URL, isDirectory: Bool, relativePath: String, isIgnored: Bool,
-        dimsDotfiles: Bool, inheritedRules: GitIgnoreStack
+        url: URL, isDirectory: Bool, isSymbolicLink: Bool, isBrokenSymlink: Bool, symlinkTarget: String?,
+        relativePath: String, isIgnored: Bool, dimsDotfiles: Bool, inheritedRules: GitIgnoreStack
     ) {
         self.url = url
         self.name = url.lastPathComponent
         self.isDirectory = isDirectory
+        self.isSymbolicLink = isSymbolicLink
+        self.isBrokenSymlink = isBrokenSymlink
+        self.symlinkTarget = symlinkTarget
         self.relativePath = relativePath
         self.isIgnored = isIgnored
         self.dimsDotfiles = dimsDotfiles
@@ -64,6 +74,8 @@ final class FileNode: Identifiable {
     /// Re-reads every loaded folder, keeping existing nodes (and their expansion state).
     /// Ignore rules are re-read too, so editing a .gitignore updates the dimming.
     func reload() {
+        // The project root's rules come from outside it, which may have changed too.
+        if isDirectory, relativePath.isEmpty { inheritedRules = GitIgnoreStack.project(at: url) }
         guard isDirectory, let old = children else { return }
         childRules = nil
         let newContents = contents()
@@ -77,6 +89,9 @@ final class FileNode: Identifiable {
                 if let fresh = freshMap[kept.url] {
                     kept.isIgnored = fresh.isIgnored
                     kept.inheritedRules = fresh.inheritedRules
+                    kept.isSymbolicLink = fresh.isSymbolicLink
+                    kept.isBrokenSymlink = fresh.isBrokenSymlink
+                    kept.symlinkTarget = fresh.symlinkTarget
                 }
                 kept.reload()
             }
@@ -88,16 +103,23 @@ final class FileNode: Identifiable {
             guard let kept = existing[node.url] else { return node }
             kept.isIgnored = node.isIgnored
             kept.inheritedRules = node.inheritedRules
+            kept.isSymbolicLink = node.isSymbolicLink
+            kept.isBrokenSymlink = node.isBrokenSymlink
+            kept.symlinkTarget = node.symlinkTarget
             return kept
         }
         children = fresh
         fresh.forEach { $0.reload() }
     }
 
-    func collapseAll() {
+    func collapseAll(reclaimMemory: Bool = false) {
         children?.forEach {
             $0.isExpanded = false
-            $0.collapseAll()
+            $0.collapseAll(reclaimMemory: reclaimMemory)
+        }
+        if reclaimMemory && !relativePath.isEmpty {
+            children = nil
+            childRules = nil
         }
     }
 
@@ -111,7 +133,7 @@ final class FileNode: Identifiable {
     }
 
     private func contents() -> [FileNode] {
-        let keys: [URLResourceKey] = [.isDirectoryKey]
+        let keys: [URLResourceKey] = [.isDirectoryKey, .isSymbolicLinkKey]
         let urls = (try? FileManager.default.contentsOfDirectory(
             at: url,
             includingPropertiesForKeys: keys,
@@ -122,9 +144,26 @@ final class FileNode: Identifiable {
         return urls
             .filter { !Self.hiddenNames.contains($0.lastPathComponent) }
             .map { childURL in
-                let isDir = (try? childURL.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+                let values = try? childURL.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+                let isSymlink = values?.isSymbolicLink ?? false
+                let pathString = childURL.path(percentEncoded: false)
+                let isDir: Bool
+                let isBroken: Bool
+                let target: String?
+                if isSymlink {
+                    // Follow the link so symlinked folders stay expandable in the tree instead of opening as text files.
+                    var resolvedIsDir: ObjCBool = false
+                    let exists = FileManager.default.fileExists(atPath: pathString, isDirectory: &resolvedIsDir)
+                    isDir = resolvedIsDir.boolValue
+                    isBroken = !exists
+                    target = try? FileManager.default.destinationOfSymbolicLink(atPath: pathString)
+                } else {
+                    isDir = values?.isDirectory ?? false
+                    isBroken = false
+                    target = nil
+                }
                 let normalized = URL(
-                    filePath: childURL.path(percentEncoded: false),
+                    filePath: pathString,
                     directoryHint: isDir ? .isDirectory : .notDirectory
                 )
                 let name = childURL.lastPathComponent
@@ -132,6 +171,9 @@ final class FileNode: Identifiable {
                 return FileNode(
                     url: normalized,
                     isDirectory: isDir,
+                    isSymbolicLink: isSymlink,
+                    isBrokenSymlink: isBroken,
+                    symlinkTarget: target,
                     relativePath: path,
                     isIgnored: isIgnored || rules.isIgnored(path, isDirectory: isDir),
                     dimsDotfiles: dimsDotfiles,

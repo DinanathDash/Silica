@@ -9,10 +9,23 @@ nonisolated final class ProjectWatcher: @unchecked Sendable {
     private var stream: FSEventStreamRef?
     private var isStopped = false
     private let onChange: @MainActor @Sendable () -> Void
+    /// Repository git directory when outside the project (linked worktree or subfolder project).
+    private let outsideGitDirectory: String?
 
     /// `onChange` runs on the main queue.
     init(url: URL, onChange: @escaping @MainActor @Sendable () -> Void) {
         self.onChange = onChange
+        let root = url.path(percentEncoded: false)
+        var watched = [root]
+        let canonicalRoot = GitRepository.canonicalPath(root).trimmingTrailingSlash
+        if let directory = GitRepository.locate(containing: url)?.gitDirectory,
+           directory != canonicalRoot + "/.git",
+           !directory.hasPrefix(canonicalRoot + "/") {
+            watched.append(directory)
+            outsideGitDirectory = directory
+        } else {
+            outsideGitDirectory = nil
+        }
 
         var context = FSEventStreamContext(
             version: 0,
@@ -29,7 +42,7 @@ nonisolated final class ProjectWatcher: @unchecked Sendable {
         }
         guard let stream = FSEventStreamCreate(
             nil, callback, &context,
-            [url.path(percentEncoded: false)] as CFArray,
+            watched as CFArray,
             FSEventStreamEventId(kFSEventStreamEventIdSinceNow),
             0.2,
             FSEventStreamCreateFlags(kFSEventStreamCreateFlagUseCFTypes | kFSEventStreamCreateFlagFileEvents)
@@ -37,9 +50,21 @@ nonisolated final class ProjectWatcher: @unchecked Sendable {
             Unmanaged.passUnretained(self).release()
             return
         }
+        let exclusions = ["node_modules", ".build", "DerivedData", "Pods", ".git/objects"]
+            .map { canonicalRoot + "/" + $0 }
+            .filter { FileManager.default.fileExists(atPath: $0) }
+        if !exclusions.isEmpty {
+            _ = FSEventStreamSetExclusionPaths(stream, exclusions as CFArray)
+        }
         self.stream = stream
         FSEventStreamSetDispatchQueue(stream, queue)
-        FSEventStreamStart(stream)
+        if !FSEventStreamStart(stream) {
+            FSEventStreamInvalidate(stream)
+            FSEventStreamRelease(stream)
+            self.stream = nil
+            isStopped = true
+            Unmanaged.passUnretained(self).release()
+        }
     }
 
     private var stopped: Bool {
@@ -72,6 +97,9 @@ nonisolated final class ProjectWatcher: @unchecked Sendable {
         guard !stopped else { return }
         // Trigger on working tree changes or git state mutations; ignore git object/log churn and build folders.
         let hasRelevantChange = paths.contains { path in
+            if isInOutsideGitDirectory(path) {
+                return changesOutsideGitStatus(path)
+            }
             if path.contains("/.git/") || path.hasSuffix("/.git") {
                 return path.hasSuffix("/.git")
                     || path.hasSuffix("/.git/")
@@ -83,6 +111,7 @@ nonisolated final class ProjectWatcher: @unchecked Sendable {
             if path.contains("/node_modules/")
                 || path.contains("/.build/")
                 || path.contains("/DerivedData/")
+                || path.contains("/Pods/")
                 || path.hasSuffix("/.DS_Store") {
                 return false
             }
@@ -93,5 +122,23 @@ nonisolated final class ProjectWatcher: @unchecked Sendable {
             guard let self, !self.stopped else { return }
             MainActor.assumeIsolated { self.onChange() }
         }
+    }
+
+    private func isInOutsideGitDirectory(_ path: String) -> Bool {
+        guard let outsideGitDirectory else { return false }
+        let trimmed = path.trimmingTrailingSlash
+        return trimmed == outsideGitDirectory || trimmed.hasPrefix(outsideGitDirectory + "/")
+    }
+
+    private func changesOutsideGitStatus(_ path: String) -> Bool {
+        guard let outsideGitDirectory else { return false }
+        let trimmed = path.trimmingTrailingSlash
+        if trimmed == outsideGitDirectory { return true }
+        guard trimmed.hasPrefix(outsideGitDirectory + "/") else { return false }
+        let suffix = trimmed.dropFirst(outsideGitDirectory.count)
+        return suffix.hasPrefix("/index")
+            || suffix.hasPrefix("/HEAD")
+            || suffix.hasPrefix("/refs")
+            || suffix.hasPrefix("/packed-refs")
     }
 }
