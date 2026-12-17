@@ -1785,13 +1785,23 @@ private struct EmptyEditorView: View {
             .font(.callout)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .task(id: workspace.effectiveIcon?.imagePath ?? workspace.rootURL.path(percentEncoded: false)) {
+        .task(id: iconTaskID) {
             if let icon = workspace.effectiveIcon, let path = icon.imagePath {
-                cachedImage = NSImage(contentsOfFile: path)
-            } else if workspace.effectiveIcon?.emoji == nil {
-                cachedImage = NSWorkspace.shared.icon(forFile: workspace.rootURL.path(percentEncoded: false))
+                cachedImage = ProjectTypeDetector.cachedImage(at: path)
+            } else if workspace.effectiveIcon == nil, ProjectTypeDetector.hasResolvedIcon(at: workspace.rootURL) {
+                cachedImage = FolderIcons.shared.icon(for: workspace.rootURL)
+            } else if workspace.effectiveIcon != nil {
+                cachedImage = nil
             }
         }
+    }
+
+    private var iconTaskID: String {
+        if let icon = workspace.effectiveIcon {
+            return icon.storage
+        }
+        let path = workspace.rootURL.path(percentEncoded: false)
+        return ProjectTypeDetector.hasResolvedIcon(at: workspace.rootURL) ? "folder:\(path)" : "pending:\(path)"
     }
 
     private func shortcut(_ title: String, keys: String) -> some View {
@@ -1820,7 +1830,8 @@ private struct EmptyEditorView: View {
     @ViewBuilder
     private var repoIconView: some View {
         Group {
-            if let icon = workspace.effectiveIcon, icon.imagePath != nil, let image = cachedImage {
+            if let icon = workspace.effectiveIcon, let path = icon.imagePath,
+               let image = cachedImage ?? ProjectTypeDetector.cachedImage(at: path) {
                 Image(nsImage: image)
                     .resizable()
                     .aspectRatio(contentMode: .fit)
@@ -1831,7 +1842,13 @@ private struct EmptyEditorView: View {
                 Text(verbatim: emoji)
                     .font(.system(size: 72))
                     .frame(width: 96, height: 96, alignment: .center)
-            } else if let image = cachedImage {
+            } else if let icon = workspace.effectiveIcon, let symbolName = icon.symbolName {
+                Image(systemName: symbolName)
+                    .resizable()
+                    .aspectRatio(contentMode: .fit)
+                    .frame(width: 72, height: 72, alignment: .center)
+            } else if ProjectTypeDetector.hasResolvedIcon(at: workspace.rootURL),
+                      let image = cachedImage {
                 Image(nsImage: image)
                     .resizable()
                     .aspectRatio(contentMode: .fit)

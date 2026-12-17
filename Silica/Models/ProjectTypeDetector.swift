@@ -88,28 +88,46 @@ final class ProjectTypeDetector {
         shared.detectIcon(at: directoryURL)
     }
 
+    /// Whether detection has finished at least once for `directoryURL` (even if no custom icon exists).
+    static func hasResolvedIcon(at directoryURL: URL) -> Bool {
+        shared.hasResolvedIcon(at: directoryURL)
+    }
+
+    private func hasResolvedIcon(at directoryURL: URL) -> Bool {
+        cache.index(forKey: directoryURL.standardizedFileURL) != nil
+    }
+
     private func detectIcon(at directoryURL: URL) -> ProjectIcon? {
         let standardized = directoryURL.standardizedFileURL
         if let cached = cache[standardized] {
             return cached
         }
-        if inFlightTasks[standardized] == nil {
-            let task = Task { @MainActor [weak self] in
-                let resolveTask = Task.detached(priority: .utility) {
-                    await Self.resolveIcon(at: standardized)
-                }
-                let icon = await withTaskCancellationHandler {
-                    await resolveTask.value
-                } onCancel: {
-                    resolveTask.cancel()
-                }
-                guard let self, !Task.isCancelled else { return }
-                self.inFlightTasks.removeValue(forKey: standardized)
-                self.cache[standardized] = .some(icon)
-            }
-            inFlightTasks[standardized] = task
-        }
+        startResolve(for: standardized)
         return nil
+    }
+
+    private func startResolve(for standardized: URL) {
+        guard inFlightTasks[standardized] == nil else { return }
+        let task = Task { @MainActor [weak self] in
+            let resolveTask = Task.detached(priority: .utility) {
+                await Self.resolveIcon(at: standardized)
+            }
+            let icon = await withTaskCancellationHandler {
+                await resolveTask.value
+            } onCancel: {
+                resolveTask.cancel()
+            }
+            guard let self, !Task.isCancelled else { return }
+            self.inFlightTasks.removeValue(forKey: standardized)
+            if let existing = self.cache[standardized], existing == icon {
+                return
+            }
+            if let path = icon?.imagePath {
+                Self.imageCache.removeObject(forKey: path as NSString)
+            }
+            self.cache[standardized] = .some(icon)
+        }
+        inFlightTasks[standardized] = task
     }
 
     static func cachedImage(at path: String) -> NSImage? {
@@ -122,18 +140,23 @@ final class ProjectTypeDetector {
         return image
     }
 
-    /// Clears the detection cache (e.g., if files in the workspace change).
+    /// Refreshes the detection cache in the background without clearing an already-resolved icon mid-scan.
     static func invalidateCache(for directoryURL: URL? = nil) {
         if let directoryURL {
-            let standardized = directoryURL.standardizedFileURL
-            shared.inFlightTasks[standardized]?.cancel()
-            shared.inFlightTasks.removeValue(forKey: standardized)
-            shared.cache.removeValue(forKey: standardized)
+            shared.refreshIcon(for: directoryURL)
         } else {
             for task in shared.inFlightTasks.values { task.cancel() }
             shared.inFlightTasks.removeAll()
             shared.cache.removeAll()
+            imageCache.removeAllObjects()
         }
+    }
+
+    private func refreshIcon(for directoryURL: URL) {
+        let standardized = directoryURL.standardizedFileURL
+        inFlightTasks[standardized]?.cancel()
+        inFlightTasks.removeValue(forKey: standardized)
+        startResolve(for: standardized)
     }
 
     nonisolated private static func resolveIcon(at url: URL) async -> ProjectIcon? {

@@ -327,15 +327,22 @@ private struct ProjectTitle: View {
             }
             withAnimation(.easeInOut(duration: 0.15)) { isHovering = hovering }
         }
-        .task {
+        .task(id: iconTaskID) {
             loadIcon()
         }
     }
 
+    private var iconTaskID: String {
+        if let icon = workspace.effectiveIcon {
+            return icon.storage
+        }
+        let path = workspace.rootURL.path(percentEncoded: false)
+        return ProjectTypeDetector.hasResolvedIcon(at: workspace.rootURL) ? "folder:\(path)" : "pending:\(path)"
+    }
+
     private func loadIcon() {
         if let detectedPath = workspace.effectiveIcon?.imagePath,
-           let repoImage = NSImage(contentsOfFile: detectedPath) {
-            repoImage.size = NSSize(width: 16, height: 16)
+           let repoImage = ProjectTypeDetector.cachedImage(at: detectedPath) {
             icon = repoImage
             isCustomImage = true
         } else if let emoji = workspace.effectiveIcon?.emoji {
@@ -347,10 +354,8 @@ private struct ProjectTitle: View {
             img.unlockFocus()
             icon = img
             isCustomImage = true
-        } else if icon == nil {
-            let image = NSWorkspace.shared.icon(forFile: workspace.rootURL.path(percentEncoded: false))
-            image.size = NSSize(width: 16, height: 16)
-            icon = image
+        } else if ProjectTypeDetector.hasResolvedIcon(at: workspace.rootURL) {
+            icon = FolderIcons.shared.icon(for: workspace.rootURL)
             isCustomImage = false
         }
     }
@@ -365,7 +370,15 @@ private struct FolderProxyIcon: NSViewRepresentable {
         let view = ProxyIconView()
         view.imageScaling = .scaleProportionallyUpOrDown
         view.imageAlignment = .alignCenter
+        view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        view.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
+        view.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        view.setContentHuggingPriority(.defaultLow, for: .vertical)
         return view
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: ProxyIconView, context: Context) -> CGSize? {
+        CGSize(width: proposal.width ?? 16, height: proposal.height ?? 16)
     }
 
     func updateNSView(_ view: ProxyIconView, context: Context) {
