@@ -749,12 +749,13 @@ final class TextController: NSObject, NSTextViewDelegate {
         let statusRes = await GitRunner.shared.run(arguments: ["status", "--porcelain", "--", relativePath], in: projectURL)
         guard !Task.isCancelled else { return ([:], []) }
         if statusRes.stdout.trimmingCharacters(in: .whitespaces).hasPrefix("??") {
-            let count = min(self.lineNumbers?.lineCount ?? 1, 3000)
+            let count = max(1, min(self.lineNumbers?.lineCount ?? 1, 3000))
             var markers: [Int: LineNumberRulerView.LineDiffKind] = [:]
-            for i in 1...max(1, count) {
+            markers.reserveCapacity(count)
+            for i in 1...count {
                 markers[i] = .added
             }
-            let lines = (self.textView.string as NSString).components(separatedBy: "\n")
+            let lines = Self.leadingLines(of: self.textView.string, limit: count)
             let hunks = [
                 GitHunk(oldStart: 1, oldLength: 0, newStart: 1, newLength: count, oldLines: [], newLines: lines)
             ]
@@ -762,6 +763,21 @@ final class TextController: NSObject, NSTextViewDelegate {
         }
 
         return ([:], [])
+    }
+
+    private static func leadingLines(of text: String, limit: Int) -> [String] {
+        guard limit > 0 else { return [] }
+        var lines: [String] = []
+        lines.reserveCapacity(limit)
+        var start = text.startIndex
+        while lines.count < limit, let newline = text[start...].firstIndex(of: "\n") {
+            lines.append(String(text[start..<newline]))
+            start = text.index(after: newline)
+        }
+        if lines.count < limit {
+            lines.append(String(text[start...]))
+        }
+        return lines
     }
 
     private static func parseDiffOutput(_ output: String) -> (markers: [Int: LineNumberRulerView.LineDiffKind], hunks: [GitHunk]) {

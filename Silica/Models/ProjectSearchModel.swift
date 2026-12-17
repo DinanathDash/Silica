@@ -126,12 +126,16 @@ nonisolated enum ProjectSearch {
         let options: NSString.CompareOptions = caseSensitive ? [.literal] : [.caseInsensitive]
         for item in ProjectFileIndex.scan(root: root) {
             if Task.isCancelled { return Outcome() }
-            guard let text = overrides[item.url] ?? readText(item.url) else { continue }
-            let matches = search(text as NSString, for: query, options: options, file: item.url,
-                                 limit: maxMatches - outcome.matchCount)
-            guard !matches.isEmpty else { continue }
-            outcome.files.append(SearchFileResult(url: item.url, path: item.path, matches: matches))
-            outcome.matchCount += matches.count
+            let fileResult: SearchFileResult? = autoreleasepool {
+                guard let text = overrides[item.url] ?? readText(item.url) else { return nil }
+                let matches = search(text as NSString, for: query, options: options, file: item.url,
+                                     limit: maxMatches - outcome.matchCount)
+                guard !matches.isEmpty else { return nil }
+                return SearchFileResult(url: item.url, path: item.path, matches: matches)
+            }
+            guard let fileResult else { continue }
+            outcome.files.append(fileResult)
+            outcome.matchCount += fileResult.matches.count
             if outcome.matchCount >= maxMatches {
                 outcome.isTruncated = true
                 break

@@ -74,7 +74,7 @@ final class ProjectTypeDetector {
     static let shared = ProjectTypeDetector()
 
     private var cache: [URL: ProjectIcon?] = [:]
-    @ObservationIgnored private var inFlightTasks: [URL: Task<Void, Never>] = [:]
+    @ObservationIgnored private var inFlightTasks: [URL: (token: UUID, task: Task<Void, Never>)] = [:]
     @ObservationIgnored private static let imageCache: NSCache<NSString, NSImage> = {
         let cache = NSCache<NSString, NSImage>()
         cache.countLimit = 64
@@ -108,6 +108,7 @@ final class ProjectTypeDetector {
 
     private func startResolve(for standardized: URL) {
         guard inFlightTasks[standardized] == nil else { return }
+        let token = UUID()
         let task = Task { @MainActor [weak self] in
             let resolveTask = Task.detached(priority: .utility) {
                 await Self.resolveIcon(at: standardized)
@@ -117,8 +118,11 @@ final class ProjectTypeDetector {
             } onCancel: {
                 resolveTask.cancel()
             }
-            guard let self, !Task.isCancelled else { return }
-            self.inFlightTasks.removeValue(forKey: standardized)
+            guard let self else { return }
+            if self.inFlightTasks[standardized]?.token == token {
+                self.inFlightTasks.removeValue(forKey: standardized)
+            }
+            guard !Task.isCancelled else { return }
             if let existing = self.cache[standardized], existing == icon {
                 return
             }
@@ -127,7 +131,7 @@ final class ProjectTypeDetector {
             }
             self.cache[standardized] = .some(icon)
         }
-        inFlightTasks[standardized] = task
+        inFlightTasks[standardized] = (token, task)
     }
 
     static func cachedImage(at path: String) -> NSImage? {
@@ -145,7 +149,7 @@ final class ProjectTypeDetector {
         if let directoryURL {
             shared.refreshIcon(for: directoryURL)
         } else {
-            for task in shared.inFlightTasks.values { task.cancel() }
+            for entry in shared.inFlightTasks.values { entry.task.cancel() }
             shared.inFlightTasks.removeAll()
             shared.cache.removeAll()
             imageCache.removeAllObjects()
@@ -154,7 +158,7 @@ final class ProjectTypeDetector {
 
     private func refreshIcon(for directoryURL: URL) {
         let standardized = directoryURL.standardizedFileURL
-        inFlightTasks[standardized]?.cancel()
+        inFlightTasks[standardized]?.task.cancel()
         inFlightTasks.removeValue(forKey: standardized)
         startResolve(for: standardized)
     }
@@ -203,26 +207,33 @@ final class ProjectTypeDetector {
             }
         }
 
-        // 2. Search for Apple .icon bundles (Icon Composer), .appiconset, or .icns off the main thread
-        if let iconBundle = await findIconBundle(at: url, fm: fm) {
-            return .image(iconBundle)
+        // 2. Single directory scan collecting .icon bundles and the first .icns / .appiconset / logo imageset fallback.
+        let (iconBundles, assetFallback) = scanIconCandidates(at: url, fm: fm)
+        for bundleURL in iconBundles {
+            if Task.isCancelled { return nil }
+            if let resolved = await resolveIconBundle(bundleURL, fm: fm) {
+                return .image(resolved)
+            }
         }
 
-        if let iconAsset = findAppIconAsset(at: url, fm: fm) {
-            return .image(iconAsset)
+        if let assetFallback {
+            return .image(assetFallback)
         }
 
         return nil
     }
 
-    nonisolated private static func findIconBundle(at rootURL: URL, fm: FileManager) async -> String? {
+    nonisolated private static func scanIconCandidates(at rootURL: URL, fm: FileManager) -> (iconBundles: [URL], assetFallback: String?) {
         let enumerator = fm.enumerator(
             at: rootURL,
             includingPropertiesForKeys: [.isDirectoryKey],
             options: [.skipsHiddenFiles, .skipsPackageDescendants]
         )
+        var iconBundles: [URL] = []
+        var assetFallback: String?
+
         while let fileURL = enumerator?.nextObject() as? URL {
-            if Task.isCancelled { return nil }
+            if Task.isCancelled { return ([], nil) }
             let relativePath = fileURL.path.replacingOccurrences(of: rootURL.path, with: "")
             let components = relativePath.split(separator: "/")
             if components.count > 5 {
@@ -234,23 +245,50 @@ final class ProjectTypeDetector {
                 continue
             }
 
-            if fileURL.pathExtension == "icon" {
+            let ext = fileURL.pathExtension
+            if ext == "icon" {
                 enumerator?.skipDescendants()
-                if let rendered = await renderedThumbnailPath(for: fileURL) {
-                    return rendered
+                iconBundles.append(fileURL)
+                continue
+            }
+
+            if assetFallback == nil {
+                if ext == "icns" {
+                    assetFallback = fileURL.path
+                } else if ext == "appiconset" {
+                    enumerator?.skipDescendants()
+                    if let pngs = try? fm.contentsOfDirectory(atPath: fileURL.path) {
+                        let images = pngs.filter { $0.hasSuffix(".png") }
+                        if let best = images.sorted(by: { $0.count > $1.count }).first {
+                            assetFallback = fileURL.appendingPathComponent(best).path
+                        }
+                    }
+                } else if fileURL.lastPathComponent.contains("logo") && ext == "imageset" {
+                    enumerator?.skipDescendants()
+                    if let pngs = try? fm.contentsOfDirectory(atPath: fileURL.path),
+                       let png = pngs.first(where: { $0.hasSuffix(".png") }) {
+                        assetFallback = fileURL.appendingPathComponent(png).path
+                    }
                 }
-                let assetsURL = fileURL.appendingPathComponent("Assets")
-                if let assetFiles = try? fm.contentsOfDirectory(atPath: assetsURL.path) {
-                    let candidates = assetFiles.filter {
-                        !$0.lowercased().contains("shadow") && ($0.hasSuffix(".png") || $0.hasSuffix(".svg"))
-                    }
-                    if let mascot = candidates.first(where: { $0.lowercased().contains("mascot") || $0.lowercased().contains("logo") || $0.lowercased().contains("icon") }) {
-                        return assetsURL.appendingPathComponent(mascot).path
-                    }
-                    if let first = candidates.first {
-                        return assetsURL.appendingPathComponent(first).path
-                    }
-                }
+            }
+        }
+        return (iconBundles, assetFallback)
+    }
+
+    nonisolated private static func resolveIconBundle(_ fileURL: URL, fm: FileManager) async -> String? {
+        if let rendered = await renderedThumbnailPath(for: fileURL) {
+            return rendered
+        }
+        let assetsURL = fileURL.appendingPathComponent("Assets")
+        if let assetFiles = try? fm.contentsOfDirectory(atPath: assetsURL.path) {
+            let candidates = assetFiles.filter {
+                !$0.lowercased().contains("shadow") && ($0.hasSuffix(".png") || $0.hasSuffix(".svg"))
+            }
+            if let mascot = candidates.first(where: { $0.lowercased().contains("mascot") || $0.lowercased().contains("logo") || $0.lowercased().contains("icon") }) {
+                return assetsURL.appendingPathComponent(mascot).path
+            }
+            if let first = candidates.first {
+                return assetsURL.appendingPathComponent(first).path
             }
         }
         return nil
@@ -278,51 +316,6 @@ final class ProjectTypeDetector {
         }
         try? png.write(to: cachedFile)
         return cachedFile.path
-    }
-
-    nonisolated private static func findAppIconAsset(at rootURL: URL, fm: FileManager) -> String? {
-        let enumerator = fm.enumerator(
-            at: rootURL,
-            includingPropertiesForKeys: [.isDirectoryKey],
-            options: [.skipsHiddenFiles, .skipsPackageDescendants]
-        )
-        while let fileURL = enumerator?.nextObject() as? URL {
-            if Task.isCancelled { return nil }
-            let relativePath = fileURL.path.replacingOccurrences(of: rootURL.path, with: "")
-            let components = relativePath.split(separator: "/")
-            if components.count > 5 {
-                enumerator?.skipDescendants()
-                continue
-            }
-            if components.contains(".git") || components.contains("build.noindex") || components.contains(".build") || components.contains("node_modules") {
-                enumerator?.skipDescendants()
-                continue
-            }
-
-            if fileURL.pathExtension == "icns" {
-                return fileURL.path
-            }
-
-            if fileURL.pathExtension == "appiconset" {
-                enumerator?.skipDescendants()
-                if let pngs = try? fm.contentsOfDirectory(atPath: fileURL.path) {
-                    let images = pngs.filter { $0.hasSuffix(".png") }
-                    if let best = images.sorted(by: { $0.count > $1.count }).first {
-                        return fileURL.appendingPathComponent(best).path
-                    }
-                }
-            }
-
-            if fileURL.lastPathComponent.contains("logo") && fileURL.pathExtension == "imageset" {
-                enumerator?.skipDescendants()
-                if let pngs = try? fm.contentsOfDirectory(atPath: fileURL.path) {
-                    if let png = pngs.first(where: { $0.hasSuffix(".png") }) {
-                        return fileURL.appendingPathComponent(png).path
-                    }
-                }
-            }
-        }
-        return nil
     }
 }
 

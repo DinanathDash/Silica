@@ -282,8 +282,8 @@ actor GitRunner {
                     // Wait for cancel handlers on `ioQueue` to flush/close descriptors before reading buffers.
                     ioQueue.async {
                         let elapsedMs = Int((CFAbsoluteTimeGetCurrent() - startTime) * 1000)
-                        let outStr = stdoutBuf.string()
-                        var errStr = stderrBuf.string()
+                        let outStr = stdoutBuf.takeString()
+                        var errStr = stderrBuf.takeString()
                         if let overrideError, errStr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                             errStr = overrideError
                         }
@@ -326,8 +326,17 @@ actor GitRunner {
                     }
                 }
 
+                state.setCancelFallback {
+                    finishIfNeeded(-1, "Operation cancelled.")
+                }
+
                 stdoutSource.resume()
                 stderrSource.resume()
+
+                guard state.shouldLaunch() else {
+                    finishIfNeeded(-1, "Operation cancelled.")
+                    return
+                }
 
                 do {
                     try process.run()
@@ -340,11 +349,8 @@ actor GitRunner {
                 state.armTimeout(seconds: timeout) {
                     finishIfNeeded(-1, "Operation timed out after \(Int(timeout))s.")
                 }
-                state.setCancelFallback {
-                    finishIfNeeded(-1, "Operation cancelled.")
-                }
 
-                if Task.isCancelled {
+                if state.markLaunchedAndCheckCancelled() || Task.isCancelled {
                     state.cancelProcess()
                 }
             }
@@ -376,7 +382,11 @@ actor GitRunner {
             while true {
                 let count = Darwin.read(fd, &scratch, scratch.count)
                 if count > 0 {
-                    buffer.append(Data(scratch.prefix(count)))
+                    scratch.withUnsafeBytes { raw in
+                        if let base = raw.baseAddress {
+                            buffer.append(bytes: base, count: count)
+                        }
+                    }
                 } else if count < 0 && errno == EINTR {
                     continue
                 } else if count < 0 && errno == EAGAIN {
@@ -394,7 +404,11 @@ actor GitRunner {
                     while true {
                         let count = Darwin.read(fd, &scratch, scratch.count)
                         if count > 0 {
-                            buffer.append(Data(scratch.prefix(count)))
+                            scratch.withUnsafeBytes { raw in
+                                if let base = raw.baseAddress {
+                                    buffer.append(bytes: base, count: count)
+                                }
+                            }
                         } else if count < 0 && errno == EINTR {
                             continue
                         } else {
@@ -468,6 +482,7 @@ private nonisolated final class ProcessExecutionState: @unchecked Sendable {
     private var finished = false
     private var timedOut = false
     private var cancelled = false
+    private var hasLaunched = false
     private var timeoutWorkItem: DispatchWorkItem?
     private var killWorkItem: DispatchWorkItem?
     private var fallbackWorkItem: DispatchWorkItem?
@@ -486,6 +501,21 @@ private nonisolated final class ProcessExecutionState: @unchecked Sendable {
     var didCancel: Bool {
         lock.lock()
         defer { lock.unlock() }
+        return cancelled
+    }
+
+    func shouldLaunch() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if Task.isCancelled { cancelled = true }
+        return !finished && !cancelled
+    }
+
+    func markLaunchedAndCheckCancelled() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        hasLaunched = true
+        if Task.isCancelled { cancelled = true }
         return cancelled
     }
 
@@ -515,7 +545,7 @@ private nonisolated final class ProcessExecutionState: @unchecked Sendable {
 
     func setCancelFallback(_ fallback: @escaping @Sendable () -> Void) {
         lock.lock()
-        let alreadyCancelled = cancelled && !finished
+        let alreadyCancelled = cancelled && !finished && hasLaunched
         if !finished {
             cancelFallback = fallback
         }
@@ -568,6 +598,10 @@ private nonisolated final class ProcessExecutionState: @unchecked Sendable {
             timedOut = true
         } else {
             cancelled = true
+        }
+        guard hasLaunched else {
+            lock.unlock()
+            return
         }
         let proc = process
         let pid = proc?.processIdentifier ?? 0
@@ -641,18 +675,21 @@ private nonisolated final class OutputBuffer: @unchecked Sendable {
     private var data = Data()
     private let maxBytes = 15 * 1024 * 1024 // 15MB cap to avoid runaway allocations
 
-    func append(_ chunk: Data) {
+    func append(bytes: UnsafeRawPointer, count: Int) {
         lock.lock()
         if data.count < maxBytes {
-            let allowed = min(chunk.count, maxBytes - data.count)
-            data.append(chunk.prefix(allowed))
+            let allowed = min(count, maxBytes - data.count)
+            data.append(bytes.assumingMemoryBound(to: UInt8.self), count: allowed)
         }
         lock.unlock()
     }
 
-    func string() -> String {
+    func takeString() -> String {
         lock.lock()
-        defer { lock.unlock() }
+        defer {
+            data = Data()
+            lock.unlock()
+        }
         return String(decoding: data, as: UTF8.self)
     }
 }

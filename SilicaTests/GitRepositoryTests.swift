@@ -285,5 +285,65 @@ struct GitRunnerProcessTests {
             #expect(!alive)
         }
     }
+
+    @Test func preCancelledTaskDoesNotLaunchProcess() async throws {
+        let scratch = try ScratchFolder()
+        defer { scratch.remove() }
+        try scratch.folder("repo")
+        let repo = URL(filePath: scratch.path("repo"), directoryHint: .isDirectory)
+        _ = await GitRunner.shared.run(arguments: ["init"], in: repo)
+
+        let marker = repo.appending(path: "should-not-exist")
+        let aliasCmd = "!touch \"\(marker.path(percentEncoded: false))\""
+        let cancelledTask = Task {
+            try? await Task.sleep(for: .milliseconds(10))
+            return await GitRunner.shared.run(
+                arguments: ["-c", "alias.mark=\(aliasCmd)", "mark"],
+                in: repo
+            )
+        }
+        cancelledTask.cancel()
+        let result = await cancelledTask.value
+        #expect(!result.isSuccess)
+        #expect(result.stderr.contains("cancelled"))
+        #expect(!FileManager.default.fileExists(atPath: marker.path(percentEncoded: false)))
+    }
+
+    @Test func inFlightCancellationTerminatesProcessAndDescendants() async throws {
+        let scratch = try ScratchFolder()
+        defer { scratch.remove() }
+        try scratch.folder("repo")
+        let repo = URL(filePath: scratch.path("repo"), directoryHint: .isDirectory)
+        _ = await GitRunner.shared.run(arguments: ["init"], in: repo)
+
+        let pidFile = repo.appending(path: "descendant.pid")
+        let aliasCmd = "!sh -c 'sleep 30 & echo $! > \"\(pidFile.path(percentEncoded: false))\"; wait'"
+        let task = Task {
+            await GitRunner.shared.run(
+                arguments: ["-c", "alias.waitlong=\(aliasCmd)", "waitlong"],
+                in: repo,
+                timeout: 15
+            )
+        }
+
+        for _ in 0..<100 {
+            if FileManager.default.fileExists(atPath: pidFile.path(percentEncoded: false)) { break }
+            try await Task.sleep(for: .milliseconds(30))
+        }
+        #expect(FileManager.default.fileExists(atPath: pidFile.path(percentEncoded: false)))
+
+        task.cancel()
+        let result = await task.value
+        #expect(!result.isSuccess)
+        #expect(result.stderr.contains("cancelled"))
+
+        if let pidText = try? String(contentsOf: pidFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
+           let childPid = pid_t(pidText) {
+            try await Task.sleep(for: .milliseconds(100))
+            let alive = kill(childPid, 0) == 0
+            if alive { kill(childPid, SIGKILL) }
+            #expect(!alive)
+        }
+    }
 }
 

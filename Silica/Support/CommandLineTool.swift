@@ -103,10 +103,7 @@ enum CommandLineTool {
         process.standardInput = FileHandle.nullDevice
 
         let buffer = LockedDataBuffer()
-        let stateLock = NSLock()
-        var didResume = false
-        var didCancel = false
-        var killWorkItem: DispatchWorkItem?
+        let state = AdminProcessState(process: process)
 
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
@@ -128,7 +125,11 @@ enum CommandLineTool {
                     while true {
                         let count = Darwin.read(fd, &scratch, scratch.count)
                         if count > 0 {
-                            buffer.append(Data(scratch.prefix(count)))
+                            scratch.withUnsafeBytes { raw in
+                                if let base = raw.baseAddress {
+                                    buffer.append(bytes: base, count: count)
+                                }
+                            }
                         } else if count < 0 && errno == EINTR {
                             continue
                         } else if count < 0 && errno == EAGAIN {
@@ -146,7 +147,11 @@ enum CommandLineTool {
                             while true {
                                 let count = Darwin.read(fd, &scratch, scratch.count)
                                 if count > 0 {
-                                    buffer.append(Data(scratch.prefix(count)))
+                                    scratch.withUnsafeBytes { raw in
+                                        if let base = raw.baseAddress {
+                                            buffer.append(bytes: base, count: count)
+                                        }
+                                    }
                                 } else if count < 0 && errno == EINTR {
                                     continue
                                 } else {
@@ -160,33 +165,25 @@ enum CommandLineTool {
                 }
 
                 @Sendable func finish(_ outcome: AdministratorOutcome) {
-                    stateLock.lock()
-                    guard !didResume else {
-                        stateLock.unlock()
-                        return
-                    }
-                    didResume = true
-                    let killItem = killWorkItem
-                    killWorkItem = nil
-                    stateLock.unlock()
-                    killItem?.cancel()
-
+                    guard state.markFinished() else { return }
                     readSource.cancel()
                     ioQueue.async {
                         continuation.resume(returning: outcome)
                     }
                 }
 
+                state.setCancelFallback {
+                    finish(.cancelled)
+                }
+
                 process.terminationHandler = { proc in
                     let resolveOutcome: @Sendable () -> Void = {
-                        stateLock.lock()
-                        let cancelled = didCancel || Task.isCancelled
-                        stateLock.unlock()
+                        let cancelled = state.didCancel
                         if proc.terminationStatus == 0 && !cancelled {
                             finish(.linked)
                             return
                         }
-                        let message = buffer.utf8String()
+                        let message = buffer.takeUTF8String()
                         // -128 is AppleScript's "User canceled": the prompt was dismissed.
                         finish(message.contains("-128") || cancelled ? .cancelled : .failed)
                     }
@@ -200,6 +197,11 @@ enum CommandLineTool {
 
                 readSource.resume()
 
+                guard state.shouldLaunch() else {
+                    finish(.cancelled)
+                    return
+                }
+
                 do {
                     try process.run()
                 } catch {
@@ -207,36 +209,110 @@ enum CommandLineTool {
                     return
                 }
 
-                if Task.isCancelled {
-                    stateLock.lock()
-                    didCancel = true
-                    let shouldTerminate = !didResume && process.isRunning
-                    stateLock.unlock()
-                    if shouldTerminate { process.terminate() }
+                if state.markLaunchedAndCheckCancelled() || Task.isCancelled {
+                    state.cancelProcess()
                 }
             }
         } onCancel: {
-            stateLock.lock()
+            state.cancelProcess()
+        }
+    }
+
+    private nonisolated final class AdminProcessState: @unchecked Sendable {
+        private let lock = NSLock()
+        private weak var process: Process?
+        private var didResume = false
+        private var cancelled = false
+        private var hasLaunched = false
+        private var killWorkItem: DispatchWorkItem?
+        private var fallbackWorkItem: DispatchWorkItem?
+        private var cancelFallback: (@Sendable () -> Void)?
+
+        init(process: Process) {
+            self.process = process
+        }
+
+        var didCancel: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return cancelled
+        }
+
+        func setCancelFallback(_ fallback: @escaping @Sendable () -> Void) {
+            lock.lock()
+            if !didResume {
+                cancelFallback = fallback
+            }
+            lock.unlock()
+        }
+
+        func shouldLaunch() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            if Task.isCancelled { cancelled = true }
+            return !didResume && !cancelled
+        }
+
+        func markLaunchedAndCheckCancelled() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            hasLaunched = true
+            if Task.isCancelled { cancelled = true }
+            return cancelled
+        }
+
+        func markFinished() -> Bool {
+            lock.lock()
             guard !didResume else {
-                stateLock.unlock()
+                lock.unlock()
+                return false
+            }
+            didResume = true
+            let killItem = killWorkItem
+            let fallbackItem = fallbackWorkItem
+            killWorkItem = nil
+            fallbackWorkItem = nil
+            cancelFallback = nil
+            lock.unlock()
+            killItem?.cancel()
+            fallbackItem?.cancel()
+            return true
+        }
+
+        func cancelProcess() {
+            lock.lock()
+            guard !didResume else {
+                lock.unlock()
                 return
             }
-            didCancel = true
-            let pid = process.processIdentifier
+            cancelled = true
+            guard hasLaunched, let proc = process else {
+                lock.unlock()
+                return
+            }
+            let pid = proc.processIdentifier
             if killWorkItem == nil && pid > 0 {
-                let item = DispatchWorkItem {
-                    stateLock.lock()
-                    let running = !didResume
-                    stateLock.unlock()
+                let item = DispatchWorkItem { [weak self] in
+                    guard let self else { return }
+                    self.lock.lock()
+                    let running = !self.didResume
+                    self.lock.unlock()
                     if running { kill(pid, SIGKILL) }
                 }
                 killWorkItem = item
                 DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.5, execute: item)
             }
-            let running = process.isRunning
-            stateLock.unlock()
+            if fallbackWorkItem == nil, let fallback = cancelFallback {
+                let item = DispatchWorkItem {
+                    fallback()
+                }
+                fallbackWorkItem = item
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2.5, execute: item)
+            }
+            let running = proc.isRunning
+            lock.unlock()
             if running {
-                process.terminate()
+                proc.terminate()
             }
         }
     }
@@ -245,17 +321,21 @@ enum CommandLineTool {
         private let lock = NSLock()
         private var data = Data()
 
-        func append(_ chunk: Data) {
+        func append(bytes: UnsafeRawPointer, count: Int) {
             lock.lock()
             if data.count < 64_000 {
-                data.append(chunk.prefix(64_000 - data.count))
+                let allowed = min(count, 64_000 - data.count)
+                data.append(bytes.assumingMemoryBound(to: UInt8.self), count: allowed)
             }
             lock.unlock()
         }
 
-        func utf8String() -> String {
+        func takeUTF8String() -> String {
             lock.lock()
-            defer { lock.unlock() }
+            defer {
+                data = Data()
+                lock.unlock()
+            }
             return String(decoding: data, as: UTF8.self)
         }
     }

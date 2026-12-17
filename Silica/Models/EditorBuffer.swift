@@ -595,8 +595,9 @@ final class EditorBuffer: Identifiable {
         guard let attributes = Self.attributes(of: url) else { return .deleted }
         guard let snapshot = diskSnapshot else { return .modified(nil) }
         if snapshot.matches(attributes) { return .unchanged }
-        // Images and other files that aren't kept as text are compared by date and size only.
+        // Images, non-text files, and files exceeding maxFileSize aren't loaded/hashed synchronously on MainActor.
         guard snapshot.digest != nil else { return .modified(nil) }
+        if let size = attributes.size, Int64(size) > Self.maxFileSize { return .modified(nil) }
         guard let data = try? Data(contentsOf: url) else { return .deleted }
         if Self.digest(of: data) == snapshot.digest {
             diskSnapshot = DiskSnapshot(attributes: attributes, digest: snapshot.digest)
@@ -607,7 +608,7 @@ final class EditorBuffer: Identifiable {
 
     /// Notes whether the file still exists and, for unedited text, takes in changes
     /// made by other apps. Returns `true` if the buffer can't follow the change itself
-    /// (it isn't text) and should be opened again.
+    /// (it isn't text or outgrew maxFileSize) and should be opened again.
     func syncWithDisk() -> Bool {
         guard !isUntitled else { return false }
         switch diskChange() {
@@ -622,8 +623,12 @@ final class EditorBuffer: Identifiable {
         case .modified(let data):
             if isMissingOnDisk { isMissingOnDisk = false }
             guard textController != nil else { return true }
-            if !isDirty, let data {
-                revert(to: data)
+            if !isDirty {
+                if let data {
+                    revert(to: data)
+                } else {
+                    return true
+                }
             } else if !isChangedOnDisk {
                 isChangedOnDisk = true
             }
@@ -636,7 +641,8 @@ final class EditorBuffer: Identifiable {
     /// asking. A later change on disk is noticed again.
     func keepEditsOverDisk() {
         guard let attributes = Self.attributes(of: url) else { return }
-        let digest = (try? Data(contentsOf: url)).map(Self.digest(of:))
+        let withinLimit = attributes.size.map { Int64($0) <= Self.maxFileSize } ?? true
+        let digest = withinLimit ? (try? Data(contentsOf: url)).map(Self.digest(of:)) : nil
         diskSnapshot = DiskSnapshot(attributes: attributes, digest: digest)
         isChangedOnDisk = false
     }
@@ -644,6 +650,7 @@ final class EditorBuffer: Identifiable {
     /// Replaces the text with the file on disk, discarding unsaved edits. It's one
     /// undoable change, so ⌘Z brings the edits back.
     func revertToDisk() {
+        if let size = Self.attributes(of: url)?.size, Int64(size) > Self.maxFileSize { return }
         guard let data = try? Data(contentsOf: url) else { return }
         revert(to: data)
     }

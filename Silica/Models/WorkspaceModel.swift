@@ -331,7 +331,10 @@ final class WorkspaceModel {
         withAnimation(.snappy(duration: 0.24)) {
             isSourceControlVisible = true
         }
-        Task { await sourceControl.refresh() }
+        Task { @MainActor [weak self] in
+            guard let self, !self.isClosed else { return }
+            await self.sourceControl.refresh()
+        }
     }
 
     func hideSourceControl() {
@@ -649,6 +652,7 @@ final class WorkspaceModel {
 
     /// Re-reads the tree and checks open files against the disk.
     func refresh() {
+        guard !isClosed else { return }
         root.reload()
         FolderIcons.shared.reload()
         ProjectTypeDetector.invalidateCache(for: rootURL)
@@ -658,7 +662,10 @@ final class WorkspaceModel {
         treeFilterItems = nil
         if treeFilterResult != nil { scheduleTreeFilter(after: .milliseconds(300)) }
         if isSourceControlVisible || sourceControl.isGitRepository || GitRepository.locate(containing: rootURL) != nil {
-            Task { await sourceControl.refresh() }
+            Task { @MainActor [weak self] in
+                guard let self, !self.isClosed else { return }
+                await self.sourceControl.refresh()
+            }
         }
     }
 

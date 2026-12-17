@@ -691,6 +691,10 @@ private struct EditorCardFocusMonitor: NSViewRepresentable {
         nsView.workspace = workspace
     }
 
+    static func dismantleNSView(_ nsView: MonitorView, coordinator: ()) {
+        nsView.stopWatching()
+    }
+
     final class MonitorView: NSView {
         var workspace: WorkspaceModel
         private var monitor: Any?
@@ -704,8 +708,7 @@ private struct EditorCardFocusMonitor: NSViewRepresentable {
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
-            if let monitor { NSEvent.removeMonitor(monitor) }
-            monitor = nil
+            stopWatching()
             guard window != nil else { return }
             monitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
                 guard let self, let window = self.window, event.window === window else { return event }
@@ -723,8 +726,13 @@ private struct EditorCardFocusMonitor: NSViewRepresentable {
             }
         }
 
-        deinit {
+        func stopWatching() {
             if let monitor { NSEvent.removeMonitor(monitor) }
+            monitor = nil
+        }
+
+        deinit {
+            stopWatching()
         }
     }
 }

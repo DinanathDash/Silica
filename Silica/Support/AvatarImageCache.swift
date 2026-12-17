@@ -84,14 +84,19 @@ final class AvatarImageCache {
             task = newTask
         }
 
+        let claimRelease = OneShotClaim()
         let result = await withTaskCancellationHandler {
             await task.value
         } onCancel: {
-            Task { @MainActor [weak self] in
-                self?.releaseWaiter(for: urlString, task: task)
+            if claimRelease.claim() {
+                Task { @MainActor [weak self] in
+                    self?.releaseWaiter(for: urlString, task: task)
+                }
             }
         }
-        releaseWaiter(for: urlString, task: task)
+        if claimRelease.claim() {
+            releaseWaiter(for: urlString, task: task)
+        }
 
         if let result {
             let cost = Int(result.size.width * result.size.height * 4)
@@ -108,6 +113,19 @@ final class AvatarImageCache {
             entry.task.cancel()
         } else {
             inFlight[key] = entry
+        }
+    }
+
+    private nonisolated final class OneShotClaim: @unchecked Sendable {
+        private let lock = NSLock()
+        private var claimed = false
+
+        func claim() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            guard !claimed else { return false }
+            claimed = true
+            return true
         }
     }
 
@@ -175,14 +193,19 @@ final class AvatarImageCache {
             task = newTask
         }
 
+        let claimRelease = OneShotClaim()
         let result = await withTaskCancellationHandler {
             await task.value
         } onCancel: {
-            Task { @MainActor [weak self] in
-                self?.releaseWaiter(for: key, task: task)
+            if claimRelease.claim() {
+                Task { @MainActor [weak self] in
+                    self?.releaseWaiter(for: key, task: task)
+                }
             }
         }
-        releaseWaiter(for: key, task: task)
+        if claimRelease.claim() {
+            releaseWaiter(for: key, task: task)
+        }
 
         if let result {
             let cost = Int(result.size.width * result.size.height * 4)

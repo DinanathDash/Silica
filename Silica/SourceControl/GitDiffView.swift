@@ -871,6 +871,10 @@ struct DiffFocusHost: NSViewRepresentable {
 
     func updateNSView(_ nsView: DiffFocusView, context: Context) {}
 
+    static func dismantleNSView(_ nsView: DiffFocusView, coordinator: ()) {
+        nsView.stopMonitoring()
+    }
+
     final class DiffFocusView: NSView {
         override var acceptsFirstResponder: Bool { true }
         private var monitor: Any?

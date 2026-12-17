@@ -432,38 +432,43 @@ final class SourceControlModel {
 
     nonisolated private static func countFileLinesBatch(for urls: [URL]) -> [URL: Int] {
         var counts: [URL: Int] = [:]
+        var buffer = [UInt8](repeating: 0, count: 65_536)
         for url in urls {
             if Task.isCancelled { break }
             let path = url.path(percentEncoded: false)
-            var isDir: ObjCBool = false
-            guard FileManager.default.fileExists(atPath: path, isDirectory: &isDir), !isDir.boolValue else {
+            var st = stat()
+            guard stat(path, &st) == 0,
+                  (st.st_mode & S_IFMT) == S_IFREG,
+                  st.st_size > 0 && st.st_size <= 512_000 else {
                 continue
             }
-            guard let values = try? url.resourceValues(forKeys: [.fileSizeKey]),
-                  let size = values.fileSize, size > 0 && size <= 512_000,
-                  let handle = try? FileHandle(forReadingFrom: url) else {
-                continue
-            }
-            defer { try? handle.close() }
+            let fd = Darwin.open(path, O_RDONLY)
+            guard fd >= 0 else { continue }
+            defer { _ = Darwin.close(fd) }
 
             var count = 0
             var lastByte: UInt8 = 0
             var readAny = false
-            while true {
-                let chunk = handle.readData(ofLength: 65_536)
-                if chunk.isEmpty { break }
-                readAny = true
-                for byte in chunk where byte == 0x0A {
-                    count += 1
-                }
-                if let tail = chunk.last {
-                    lastByte = tail
+            while !Task.isCancelled {
+                let bytesRead = Darwin.read(fd, &buffer, buffer.count)
+                if bytesRead > 0 {
+                    readAny = true
+                    for byte in buffer.prefix(bytesRead) where byte == 0x0A {
+                        count += 1
+                    }
+                    lastByte = buffer[bytesRead - 1]
+                } else if bytesRead < 0 && errno == EINTR {
+                    continue
+                } else {
+                    break
                 }
             }
-            if readAny && lastByte != 0x0A {
+            if !Task.isCancelled && readAny && lastByte != 0x0A {
                 count += 1
             }
-            counts[url] = count
+            if !Task.isCancelled {
+                counts[url] = count
+            }
         }
         return counts
     }
@@ -535,32 +540,53 @@ final class SourceControlModel {
             return res.stdout
         } else {
             let res = await runner.run(arguments: ["-c", "core.quotepath=false", "diff", "--find-renames", "HEAD", "--", relativePath], in: rootURL)
+            guard !Task.isCancelled else { return "" }
             if !res.stdout.isEmpty {
                 return res.stdout
             }
             let cachedDiff = await runner.run(arguments: ["-c", "core.quotepath=false", "diff", "--cached", "--find-renames", "--", relativePath], in: rootURL)
+            guard !Task.isCancelled else { return "" }
             if !cachedDiff.stdout.isEmpty {
                 return cachedDiff.stdout
             }
             let workingDiff = await runner.run(arguments: ["-c", "core.quotepath=false", "diff", "--find-renames", "--", relativePath], in: rootURL)
+            guard !Task.isCancelled else { return "" }
             if !workingDiff.stdout.isEmpty {
                 return workingDiff.stdout
             }
             // Only synthesize addition diff if the file is genuinely an untracked new file
             if status(forRelativePath: relativePath) == .untracked {
                 let fullURL = rootURL.appending(path: relativePath)
-                if let values = try? fullURL.resourceValues(forKeys: [.fileSizeKey]),
-                   let size = values.fileSize, size > 1_000_000 {
-                    return "--- /dev/null\n+++ b/\(relativePath)\n@@ -0,0 +1,1 @@\n+[File is too large to display diff (\(size / 1024) KB)]\n"
-                }
-                if let content = try? String(contentsOf: fullURL, encoding: .utf8) {
+                let synthesisTask = Task.detached(priority: .userInitiated) {
+                    if Task.isCancelled { return "" }
+                    if let values = try? fullURL.resourceValues(forKeys: [.fileSizeKey]),
+                       let size = values.fileSize, size > 1_000_000 {
+                        return "--- /dev/null\n+++ b/\(relativePath)\n@@ -0,0 +1,1 @@\n+[File is too large to display diff (\(size / 1024) KB)]\n"
+                    }
+                    guard !Task.isCancelled,
+                          let content = try? String(contentsOf: fullURL, encoding: .utf8) else {
+                        return ""
+                    }
                     var linesCount = 0
                     var body = ""
-                    content.enumerateLines { line, _ in
+                    body.reserveCapacity(min(content.utf8.count + content.utf8.count / 16, 1_100_000))
+                    content.enumerateLines { line, stop in
+                        if Task.isCancelled {
+                            stop = true
+                            return
+                        }
                         linesCount += 1
-                        body.append("+\(line)\n")
+                        body.append("+")
+                        body.append(line)
+                        body.append("\n")
                     }
+                    guard !Task.isCancelled else { return "" }
                     return "--- /dev/null\n+++ b/\(relativePath)\n@@ -0,0 +1,\(linesCount) @@\n" + body
+                }
+                return await withTaskCancellationHandler {
+                    await synthesisTask.value
+                } onCancel: {
+                    synthesisTask.cancel()
                 }
             }
             return ""
@@ -570,19 +596,22 @@ final class SourceControlModel {
     func diffForBranchCompare(targetBranch: String) async -> String {
         let base = branchName ?? "HEAD"
         let r1 = await runner.run(arguments: ["-c", "core.quotepath=false", "diff", "--find-renames", "\(targetBranch)...\(base)"], in: rootURL)
+        guard !Task.isCancelled else { return "" }
         if !r1.stdout.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return r1.stdout
         }
         let r2 = await runner.run(arguments: ["-c", "core.quotepath=false", "diff", "--find-renames", "\(base)...\(targetBranch)"], in: rootURL)
+        guard !Task.isCancelled else { return "" }
         if !r2.stdout.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return r2.stdout
         }
         let r3 = await runner.run(arguments: ["-c", "core.quotepath=false", "diff", "--find-renames", "\(targetBranch)..\(base)"], in: rootURL)
+        guard !Task.isCancelled else { return "" }
         if !r3.stdout.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return r3.stdout
         }
         let r4 = await runner.run(arguments: ["-c", "core.quotepath=false", "diff", "--find-renames", "\(base)..\(targetBranch)"], in: rootURL)
-        return r4.stdout
+        return Task.isCancelled ? "" : r4.stdout
     }
 
     func diffForFullCommit(commitHash: String) async -> String {
